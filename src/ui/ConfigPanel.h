@@ -146,7 +146,7 @@ private:
     bool StartMotion(float toScale, float toOpacity, bool easeOut, bool fromCurrent);
     void CurrentMotionValues(float& scale, float& opacity) const;
 
-    bool Render();
+    bool Render(bool commit = true);
     void DrawScene(ID2D1DeviceContext* context);
     void DrawGlass(ID2D1DeviceContext* context);
     void DrawSidebar(ID2D1DeviceContext* context);
@@ -301,7 +301,7 @@ private:
     ComPtr<IDWriteTextFormat> readoutFormat_;
     ComPtr<IDWriteTextFormat> captionFormat_;
     ComPtr<IDWriteTextFormat> miniFormat_;
-    ComPtr<IDXGISwapChain1> swapChain_;
+    ComPtr<IDCompositionSurface> surface_;
     ComPtr<ID2D1Bitmap1> backBitmap_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<ID2D1GradientStopCollection> glassStops_;

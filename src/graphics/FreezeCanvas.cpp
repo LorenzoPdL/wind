@@ -430,6 +430,7 @@ bool FreezeCanvas::Activate(const MonitorInfo& monitor, CapturedFrame&& frame) {
     ResetPenState(/*cancelStroke=*/true);
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/false);
+    scaledCursorHandoffPending_ = false;
     ReleaseFullscreenResources();
     absolutePointerSeen_ = false;
     swallowedButtonUps_ = 0;
@@ -526,6 +527,7 @@ void FreezeCanvas::Deactivate() {
     ResetPenState(/*cancelStroke=*/true);
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/true);
+    scaledCursorHandoffPending_ = false;
     swallowedButtonUps_ = 0;
     if (hwnd_ && GetCapture() == hwnd_) {
         ReleaseCapture();
@@ -607,23 +609,43 @@ bool FreezeCanvas::BindComposition() {
         DebugLogHr(L"FreezeCanvas: IDCompositionVisual::SetContent", hr);
         return false;
     }
-    // Keep this visual composed by DWM. With no effect, DWM promotes the opaque
-    // fullscreen swap chain to Independent Flip (measured CompositionMode
-    // OVERLAY), and a FreeSync panel then refreshes only when the canvas
-    // presents: 80-88 Hz idle, falling further over time, even when the canvas
-    // is not foreground. Any effect rules out promotion. 0.999 still rounds to
-    // 255/255 at 8 bpc, so the canvas stays visually opaque. Activate() handles
-    // the other trigger, being the foreground window.
-    hr = dcomp->CreateEffectGroup(&dcompEffectGroup_);
-    if (SUCCEEDED(hr)) {
-        hr = dcompEffectGroup_->SetOpacity(0.999f);
+    // Keep this visual composed by DWM. Without a shader-level filter, DWM
+    // promotes the fullscreen swap chain to Independent Flip / MPO (dropping a
+    // FreeSync/VRR panel to the canvas's ~0 Hz idle present rate). WDDM 3.2+
+    // hardware MPO planes can absorb a static SetOpacity(0.999f), whereas a
+    // strictly non-identity ColorMatrix effect forces DWM shader composition
+    // across all WDDM versions while changing 8-bit UNORM pixels by 0 LSB.
+    if (IDCompositionDevice3* dcomp3 = graphics_->GetDCompDevice3()) {
+        hr = dcomp3->CreateColorMatrixEffect(&dcompColorEffect_);
+        if (SUCCEEDED(hr) && dcompColorEffect_) {
+            const D2D1_MATRIX_5X4_F nearIdentity = D2D1::Matrix5x4F(
+                0.9999f, 0.0f, 0.0f, 0.0f,
+                0.0f,    1.0f, 0.0f, 0.0f,
+                0.0f,    0.0f, 1.0f, 0.0f,
+                0.0f,    0.0f, 0.0f, 1.0f,
+                0.0f,    0.0f, 0.0f, 0.0f);
+            hr = dcompColorEffect_->SetMatrix(nearIdentity);
+        }
+        if (SUCCEEDED(hr) && dcompColorEffect_) {
+            hr = rootVisual_->SetEffect(dcompColorEffect_.Get());
+        }
+        if (FAILED(hr)) {
+            DebugLogHr(L"FreezeCanvas: IDCompositionColorMatrixEffect", hr);
+            dcompColorEffect_.Reset();
+        }
     }
-    if (SUCCEEDED(hr)) {
-        hr = rootVisual_->SetEffect(dcompEffectGroup_.Get());
-    }
-    if (FAILED(hr)) {
-        DebugLogHr(L"FreezeCanvas: IDCompositionVisual::SetEffect", hr);
-        dcompEffectGroup_.Reset();
+    if (!dcompColorEffect_) {
+        hr = dcomp->CreateEffectGroup(&dcompEffectGroup_);
+        if (SUCCEEDED(hr)) {
+            hr = dcompEffectGroup_->SetOpacity(0.999f);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = rootVisual_->SetEffect(dcompEffectGroup_.Get());
+        }
+        if (FAILED(hr)) {
+            DebugLogHr(L"FreezeCanvas: IDCompositionVisual::SetEffect", hr);
+            dcompEffectGroup_.Reset();
+        }
     }
     // Clip children to the monitor so the activation glow, which slides up
     // from below the bottom edge, never draws outside the canvas.
@@ -1190,6 +1212,7 @@ void FreezeCanvas::ReleaseFullscreenResources() {
     }
 
     dcompTarget_.Reset();
+    dcompColorEffect_.Reset();
     dcompEffectGroup_.Reset();
     rootVisual_.Reset();
     if (hadComposition && dcomp) {
@@ -1587,7 +1610,7 @@ bool FreezeCanvas::HasLatencyTokenHeld() const noexcept {
     return latencyTokenHeld_;
 }
 
-bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency) {
+bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency, bool waitForLatency) {
     if (alreadyWaitedForLatency) {
         latencyTokenHeld_ = true;
     }
@@ -1602,7 +1625,7 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency) {
     bool ok = true;
     if (update.needsRender) {
         if (update.fullRedraw || presentCount_ == 0) {
-            ok = PresentInternal(nullptr, true);
+            ok = PresentInternal(nullptr, waitForLatency);
         } else {
             RECT clamped{};
             clamped.left = std::clamp<LONG>(update.dirtyRect.left, 0, static_cast<LONG>(width_));
@@ -1610,7 +1633,7 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency) {
             clamped.right = std::clamp<LONG>(update.dirtyRect.right, 0, static_cast<LONG>(width_));
             clamped.bottom = std::clamp<LONG>(update.dirtyRect.bottom, 0, static_cast<LONG>(height_));
             if (clamped.right > clamped.left && clamped.bottom > clamped.top) {
-                ok = PresentInternal(&clamped, true);
+                ok = PresentInternal(&clamped, waitForLatency);
             }
         }
     }
@@ -1664,11 +1687,12 @@ bool FreezeCanvas::PresentDirtyRect(const RECT& dirtyRect) {
     return PresentInternal(&clamped);
 }
 
-void FreezeCanvas::WaitForFrameLatency() const {
+bool FreezeCanvas::WaitForFrameLatency() const {
     const HANDLE waitable = frameLatencyWaitable_.Get();
-    if (waitable) {
-        WaitForSingleObjectEx(waitable, kFrameLatencyWaitMs, FALSE);
+    if (!waitable) {
+        return true;
     }
+    return WaitForSingleObjectEx(waitable, kFrameLatencyWaitMs, FALSE) == WAIT_OBJECT_0;
 }
 
 bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
@@ -1677,8 +1701,7 @@ bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
     }
 
     if (!latencyTokenHeld_ && waitForLatency) {
-        WaitForFrameLatency();
-        latencyTokenHeld_ = true;
+        latencyTokenHeld_ = WaitForFrameLatency();
     }
 
     D2D1_RECT_F clip{};
@@ -2188,6 +2211,7 @@ void FreezeCanvas::EndScaledCursor(bool warpCursor) {
         return;
     }
     scaledCursorActive_ = false;
+    scaledCursorHandoffPending_ = true;
 
     if (rawInputRegistered_) {
         RAWINPUTDEVICE device{};
@@ -2783,12 +2807,15 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                                                  static_cast<float>(GET_Y_LPARAM(lParam)));
                 bool inside = true;
                 POINT live{};
-                if (IsScaledSensitivity() && GetCursorPos(&live)) {
-                    // Moves queued while the cursor was pinned can still
-                    // arrive after a handoff; trust the live cursor position.
-                    inside = WindowFromPoint(live) == hwnd_;
-                    ScreenToClient(hwnd_, &live);
-                    pt = D2D1::Point2F(static_cast<float>(live.x), static_cast<float>(live.y));
+                if (scaledCursorHandoffPending_) {
+                    scaledCursorHandoffPending_ = false;
+                    if (GetCursorPos(&live)) {
+                        // Moves queued while the cursor was pinned can still
+                        // arrive after a handoff; trust the live cursor position.
+                        inside = WindowFromPoint(live) == hwnd_;
+                        ScreenToClient(hwnd_, &live);
+                        pt = D2D1::Point2F(static_cast<float>(live.x), static_cast<float>(live.y));
+                    }
                 }
                 lastPointerPos_ = pt;
                 strokeEngine_.UpdateCursor(pt, inside);

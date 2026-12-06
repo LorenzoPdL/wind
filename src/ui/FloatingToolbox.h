@@ -197,7 +197,7 @@ private:
     bool StartMotion(float toY, float toOpacity, bool easeOut, bool fromCurrent);
     void CurrentMotionValues(float& y, float& opacity) const;
 
-    bool Render();
+    bool Render(bool commit = true);
     void DrawIcon(ID2D1DeviceContext* context, size_t icon, D2D1_POINT_2F center, float iconDip,
                   const D2D1_COLOR_F& color, const D2D1_COLOR_F* accentColor);
     // Square controls share cached squircle geometries (34 DIP tools/actions,
@@ -280,7 +280,7 @@ private:
     ComPtr<IDWriteTextFormat> readoutFormat_;
 
     // Visible-only GPU / composition resources.
-    ComPtr<IDXGISwapChain1> swapChain_;
+    ComPtr<IDCompositionSurface> surface_;
     ComPtr<ID2D1Bitmap1> backBitmap_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<ID2D1GradientStopCollection> glassStops_;

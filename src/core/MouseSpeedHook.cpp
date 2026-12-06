@@ -102,7 +102,7 @@ void MouseSpeedHook::Disable() {
 
 void MouseSpeedHook::ThreadMain(HINSTANCE hInstance, HANDLE readyEvent) {
     // Keep cursor scaling responsive even when the UI/GPU thread is busy.
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     // Force creation of this thread's message queue before signalling ready so
     // PostThreadMessageW(WM_QUIT) from Disable() is guaranteed to be delivered.
@@ -113,6 +113,10 @@ void MouseSpeedHook::ThreadMain(HINSTANCE hInstance, HANDLE readyEvent) {
     fracY_ = 0.0;
     lastSetPos_ = POINT{};
     hasLastPos_ = false;
+    lastOwnCheckTick_ = 0;
+    lastOwnWindow_ = false;
+    lastCursorInfoTick_ = 0;
+    lastCursorHidden_ = false;
 
     threadId_.store(GetCurrentThreadId(), std::memory_order_release);
     s_instance_.store(this, std::memory_order_release);
@@ -155,18 +159,27 @@ LRESULT CALLBACK MouseSpeedHook::HookProc(int nCode, WPARAM wParam, LPARAM lPara
         constexpr DWORD kPenOrTouchSig = 0xFF515700u;
         const bool injected = (ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
         const bool penOrTouch = (static_cast<DWORD>(ms->dwExtraInfo) & kPenOrTouchMask) == kPenOrTouchSig;
+        if (penOrTouch && !injected) {
+            self->hasLastPos_ = false;
+            self->lastCursorInfoTick_ = 0;
+        }
         if (!injected && !penOrTouch) {
+            const ULONGLONG nowTick = GetTickCount64();
             // If Windows suppressed the mouse cursor after pen/touch use, pass
             // this hardware mouse packet through unconsumed so Win32k exits
             // CURSOR_SUPPRESSED immediately on the frozen monitor.
-            CURSORINFO ci{};
-            ci.cbSize = sizeof(ci);
-            const bool cursorHidden =
-                GetCursorInfo(&ci) != FALSE &&
-                ((ci.flags & CURSOR_SUPPRESSED) != 0 || (ci.flags & CURSOR_SHOWING) == 0);
             const bool wake = self->wakePending_.exchange(false, std::memory_order_acq_rel);
             const bool penNow = self->penActive_.exchange(false, std::memory_order_acq_rel);
-            if (cursorHidden || wake || penNow) {
+            if (wake || penNow || !self->hasLastPos_ || self->lastCursorHidden_ ||
+                (nowTick - self->lastCursorInfoTick_) >= 50u) {
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                self->lastCursorHidden_ =
+                    GetCursorInfo(&ci) != FALSE &&
+                    ((ci.flags & CURSOR_SUPPRESSED) != 0 || (ci.flags & CURSOR_SHOWING) == 0);
+                self->lastCursorInfoTick_ = nowTick;
+            }
+            if (self->lastCursorHidden_ || wake || penNow) {
                 self->hasLastPos_ = false;
                 return CallNextHookEx(nullptr, nCode, wParam, lParam);
             }
@@ -179,65 +192,65 @@ LRESULT CALLBACK MouseSpeedHook::HookProc(int nCode, WPARAM wParam, LPARAM lPara
                     self->boundsRight_.load(std::memory_order_relaxed),
                     self->boundsBottom_.load(std::memory_order_relaxed),
                 };
-                if (!PtInRect(&bounds, cur) || !IsOwnWindowAt(cur)) {
-                    // Off the frozen monitor, or another app's window is on top
-                    // there (Snipping Tool, a toast, Task Manager...): leave the
-                    // hardware move untouched. Swallowing it and warping the
-                    // cursor instead starves apps that track real mouse input
-                    // (the snip selection only redrew on clicks).
+                if (!PtInRect(&bounds, cur)) {
                     self->hasLastPos_ = false;
+                    self->lastOwnWindow_ = false;
                 } else {
-                    const LONG dx = ms->pt.x - cur.x;
-                    const LONG dy = ms->pt.y - cur.y;
-                    if (dx != 0 || dy != 0) {
-                        if (!self->hasLastPos_ || cur.x != self->lastSetPos_.x ||
-                            cur.y != self->lastSetPos_.y) {
-                            self->fracX_ = 0.0;
-                            self->fracY_ = 0.0;
-                        }
-                        const double gain = static_cast<double>(self->gain_.load(std::memory_order_acquire));
-                        self->fracX_ += static_cast<double>(dx) * gain;
-                        self->fracY_ += static_cast<double>(dy) * gain;
-                        const LONG stepX = static_cast<LONG>(std::lround(self->fracX_));
-                        const LONG stepY = static_cast<LONG>(std::lround(self->fracY_));
-                        self->fracX_ -= static_cast<double>(stepX);
-                        self->fracY_ -= static_cast<double>(stepY);
+                    const bool needOwnCheck = !self->hasLastPos_ || !self->lastOwnWindow_ ||
+                                              cur.x != self->lastSetPos_.x || cur.y != self->lastSetPos_.y ||
+                                              (nowTick - self->lastOwnCheckTick_) >= 32u;
+                    if (needOwnCheck) {
+                        // Cache briefly so 1k-8k Hz packets avoid walking the desktop window tree every packet.
+                        self->lastOwnWindow_ = IsOwnWindowAt(cur);
+                        self->lastOwnCheckTick_ = nowTick;
+                    }
+                    if (!self->lastOwnWindow_) {
+                        // Another app's window is on top (Snipping Tool, toast, Task Manager...):
+                        // leave the hardware move untouched so its input isn't starved.
+                        self->hasLastPos_ = false;
+                    } else {
+                        const LONG dx = ms->pt.x - cur.x;
+                        const LONG dy = ms->pt.y - cur.y;
+                        if (dx != 0 || dy != 0) {
+                            if (!self->hasLastPos_ || cur.x != self->lastSetPos_.x ||
+                                cur.y != self->lastSetPos_.y) {
+                                self->fracX_ = 0.0;
+                                self->fracY_ = 0.0;
+                            }
+                            const double gain = static_cast<double>(self->gain_.load(std::memory_order_acquire));
+                            self->fracX_ += static_cast<double>(dx) * gain;
+                            self->fracY_ += static_cast<double>(dy) * gain;
+                            const LONG stepX = static_cast<LONG>(std::lround(self->fracX_));
+                            const LONG stepY = static_cast<LONG>(std::lround(self->fracY_));
+                            self->fracX_ -= static_cast<double>(stepX);
+                            self->fracY_ -= static_cast<double>(stepY);
 
-                        if (stepX == 0 && stepY == 0) {
-                            self->lastSetPos_ = cur;
+                            if (stepX == 0 && stepY == 0) {
+                                self->lastSetPos_ = cur;
+                                self->hasLastPos_ = true;
+                                return 1;
+                            }
+
+                            POINT target{ cur.x + stepX, cur.y + stepY };
+                            if (!PtInRect(&bounds, target) &&
+                                MonitorFromPoint(target, MONITOR_DEFAULTTONULL) == nullptr) {
+                                const LONG clampedX = std::clamp(target.x, bounds.left, bounds.right - 1);
+                                const LONG clampedY = std::clamp(target.y, bounds.top, bounds.bottom - 1);
+                                if (clampedX != target.x) {
+                                    self->fracX_ = 0.0;
+                                }
+                                if (clampedY != target.y) {
+                                    self->fracY_ = 0.0;
+                                }
+                                target.x = clampedX;
+                                target.y = clampedY;
+                            }
+
+                            SetCursorPos(target.x, target.y);
+                            self->lastSetPos_ = target;
                             self->hasLastPos_ = true;
                             return 1;
                         }
-
-                        POINT target{ cur.x + stepX, cur.y + stepY };
-                        if (MonitorFromPoint(target, MONITOR_DEFAULTTONULL) == nullptr) {
-                            const LONG clampedX = std::clamp(target.x, bounds.left, bounds.right - 1);
-                            const LONG clampedY = std::clamp(target.y, bounds.top, bounds.bottom - 1);
-                            if (clampedX != target.x) {
-                                self->fracX_ = 0.0;
-                            }
-                            if (clampedY != target.y) {
-                                self->fracY_ = 0.0;
-                            }
-                            target.x = clampedX;
-                            target.y = clampedY;
-                        }
-
-                        SetCursorPos(target.x, target.y);
-                        POINT actual{};
-                        if (GetCursorPos(&actual)) {
-                            if (actual.x != target.x) {
-                                self->fracX_ = 0.0;
-                            }
-                            if (actual.y != target.y) {
-                                self->fracY_ = 0.0;
-                            }
-                            self->lastSetPos_ = actual;
-                        } else {
-                            self->lastSetPos_ = target;
-                        }
-                        self->hasLastPos_ = true;
-                        return 1;
                     }
                 }
             }

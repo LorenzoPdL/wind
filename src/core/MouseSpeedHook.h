@@ -68,6 +68,10 @@ private:
     double fracY_ = 0.0;
     POINT lastSetPos_{};
     bool hasLastPos_ = false;
+    ULONGLONG lastOwnCheckTick_ = 0;
+    bool lastOwnWindow_ = false;
+    ULONGLONG lastCursorInfoTick_ = 0;
+    bool lastCursorHidden_ = false;
 };
 
 } // namespace wind

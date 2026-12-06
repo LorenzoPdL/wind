@@ -148,6 +148,7 @@ bool CheckAllGetters(const wind::GraphicsDevice& graphics)
     ok &= CHECK(graphics.GetD2DDevice() != nullptr);
     ok &= CHECK(graphics.GetD2DContext() != nullptr);
     ok &= CHECK(graphics.GetDCompDevice() != nullptr);
+    ok &= CHECK(graphics.GetDCompDevice3() != nullptr);
     return ok;
 }
 
@@ -395,7 +396,8 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
     CHECK(canvas.GetStrokeCount() == 1);
     CHECK(canvas.GetToolState().canUndo);
     CHECK(canvas.GetToolState().canClear);
-    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.FlushPendingRender(false, false));
+    CHECK(!canvas.HasLatencyTokenHeld());
 
     // Add a second stroke (Arrow) and verify Undo + ClearAll vector replay.
     canvas.SetTool(wind::ToolType::Arrow);
@@ -1515,6 +1517,55 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         REQUIRE(readTargetPixels(inkRt.Get(), redoInk));
         CHECK(redoInk == afterCommitInk);
         engine.ClearDeviceResources();
+    }
+
+    Section("FloatingToolbox click + immediate FreezeCanvas draw (IDCompositionSurface + DComp3)");
+    {
+        canvas.SetTool(wind::ToolType::Pen);
+        const size_t strokesBefore = canvas.GetStrokeCount();
+        wind::FloatingToolbox tb;
+        wind::ToolboxCallbacks tbCb{};
+        tbCb.onSelectTool = [&](wind::ToolType tool) {
+            canvas.SetTool(tool);
+            tb.UpdateState(canvas.GetToolState());
+        };
+        REQUIRE(tb.Initialize(GetModuleHandleW(nullptr), &graphics, std::move(tbCb)));
+
+        wind::AppConfig uiCfg = canvas.GetConfig();
+        uiCfg.showUiInCapture = true;
+        tb.UpdateConfig(uiCfg);
+        REQUIRE(tb.Show(monitor, canvas.GetToolState(), canvas.GetFrozenBitmap()));
+        CHECK(tb.GetPresentCount() == 1);
+
+        RECT tbRect{};
+        REQUIRE(GetClientRect(tb.GetHwnd(), &tbRect) != FALSE);
+        const int row1Y = static_cast<int>(std::lround(38.0f * monitor.ScaleY()));
+        int firstHoverX = -1;
+        for (int x = 0; x < tbRect.right; x += 6) {
+            SendMessageW(tb.GetHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(x, row1Y));
+            if (tb.GetPresentCount() > 1) {
+                firstHoverX = x;
+                break;
+            }
+        }
+        REQUIRE(firstHoverX >= 0);
+
+        const int highlighterX = firstHoverX + static_cast<int>(std::lround(40.0f * monitor.ScaleX()));
+        const uint64_t beforeClick = tb.GetPresentCount();
+        SendMessageW(tb.GetHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(highlighterX, row1Y));
+        SendMessageW(tb.GetHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(highlighterX, row1Y));
+        SendMessageW(tb.GetHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(highlighterX, row1Y));
+        SendMessageW(tb.GetHwnd(), WM_MOUSELEAVE, 0, 0);
+        CHECK(tb.GetPresentCount() > beforeClick);
+        CHECK(canvas.GetToolState().tool == wind::ToolType::Highlighter);
+
+        MouseDrag(hwnd, { { 120, 420 }, { 220, 440 }, { 320, 420 } });
+        CHECK(canvas.FlushPendingRender(false, false));
+        CHECK(!canvas.HasLatencyTokenHeld());
+        CHECK(canvas.GetStrokeCount() == strokesBefore + 1);
+
+        tb.HideImmediate();
+        tb.Shutdown();
     }
 
     Section("FreezeCanvas::Deactivate (cycle 2)");

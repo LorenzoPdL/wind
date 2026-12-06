@@ -53,6 +53,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
             }
 
             // Drain all queued pointer/input messages before rendering this frame.
+            // Cap each batch so continuous 4k-8k Hz input cannot starve rendering
+            // once the swap chain is ready to present.
+            constexpr int kMaxMessagesPerBatch = 32;
+            int drained = 0;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
                     exitCode = static_cast<int>(msg.wParam);
@@ -61,29 +65,42 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                if (++drained >= kMaxMessagesPerBatch) {
+                    drained = 0;
+                    if (app.HasPendingCanvasRender()) {
+                        if (app.HasLatencyTokenHeld()) {
+                            break;
+                        }
+                        if (HANDLE waitable = app.GetFrameLatencyWaitableObject();
+                            waitable != nullptr && WaitForSingleObject(waitable, 0) == WAIT_OBJECT_0) {
+                            app.FlushPendingCanvasRender(true, true);
+                        }
+                    }
+                }
             }
             if (!running || !app.HasPendingCanvasRender()) {
                 continue;
             }
 
             if (app.HasLatencyTokenHeld()) {
-                app.FlushPendingCanvasRender(true);
+                app.FlushPendingCanvasRender(true, true);
             } else if (HANDLE waitable = app.GetFrameLatencyWaitableObject(); waitable != nullptr) {
-                // The waitable normally signals within one refresh (measured:
-                // zero timeouts at 240 Hz with a 1 kHz mouse). The timeout is only
-                // a safety net. Without timeBeginPeriod, Windows rounds it up to
-                // the ~15.6 ms scheduler tick, so a smaller value would not wake
-                // any sooner.
-                constexpr DWORD kFrameLatencySafetyTimeoutMs = 16;
+                // Sized cleanly above one 60 Hz refresh (~16.7 ms) so 60-75 Hz displays
+                // never spuriously time out between vblanks.
+                constexpr DWORD kFrameLatencySafetyTimeoutMs = 34;
                 const DWORD waitResult = MsgWaitForMultipleObjectsEx(
                     1, &waitable, kFrameLatencySafetyTimeoutMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (waitResult == WAIT_OBJECT_0 + 1) {
                     // More high-polling-rate input arrived before VSync; drain it first.
                     continue;
                 }
-                app.FlushPendingCanvasRender(waitResult == WAIT_OBJECT_0);
+                if (waitResult == WAIT_OBJECT_0) {
+                    app.FlushPendingCanvasRender(true, true);
+                } else {
+                    app.FlushPendingCanvasRender(false, false);
+                }
             } else {
-                app.FlushPendingCanvasRender(false);
+                app.FlushPendingCanvasRender(false, false);
             }
         }
 

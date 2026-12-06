@@ -27,6 +27,12 @@ public:
     bool RecoverFromDeviceLost();
     bool IsInitialized() const;
     void TrimMemory() const;
+    bool PresentBitmapToDCompSurface(IDCompositionSurface* surface,
+                                     ID2D1Bitmap1* source,
+                                     UINT width,
+                                     UINT height,
+                                     bool commit,
+                                     const wchar_t* owner) const;
 
     ID3D11Device* GetD3DDevice() const;
     ID3D11DeviceContext* GetD3DContext() const;
@@ -36,6 +42,7 @@ public:
     ID2D1Device* GetD2DDevice() const;
     ID2D1DeviceContext* GetD2DContext() const;
     IDCompositionDevice* GetDCompDevice() const;
+    IDCompositionDevice3* GetDCompDevice3() const;
 
 private:
     bool CreateD3DDevice();
@@ -48,6 +55,7 @@ private:
     ComPtr<ID2D1Device> d2dDevice_;
     ComPtr<ID2D1DeviceContext> d2dContext_;
     ComPtr<IDCompositionDevice> dcompDevice_;
+    ComPtr<IDCompositionDevice3> dcompDevice3_;
     bool initialized_ = false;
 };
 

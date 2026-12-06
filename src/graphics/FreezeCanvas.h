@@ -129,7 +129,7 @@ public:
     // Batched frame-throttled rendering hooks
     bool HasPendingRender() const noexcept;
     bool HasLatencyTokenHeld() const noexcept;
-    bool FlushPendingRender(bool alreadyWaitedForLatency = false);
+    bool FlushPendingRender(bool alreadyWaitedForLatency = false, bool waitForLatency = true);
     ID2D1Bitmap1* GetFrozenBitmap() const;
     ID2D1BitmapRenderTarget* GetInkTarget() const;
     HANDLE GetFrameLatencyWaitableObject() const;
@@ -194,7 +194,7 @@ private:
     bool RenderGlowSurface(const GlowRaster& raster);
     void ReleaseGlowResources(bool commit);
 
-    void WaitForFrameLatency() const;
+    bool WaitForFrameLatency() const;
     bool RenderLayers(const D2D1_RECT_F* clipRect);
     bool PresentInternal(const RECT* dirtyRect, bool waitForLatency = true);
     void InvokeDismiss();
@@ -256,6 +256,7 @@ private:
     // "Always" mode, and raw-input software cursor fallback / "While Drawing".
     MouseSpeedHook speedHook_;
     bool scaledCursorActive_ = false;
+    bool scaledCursorHandoffPending_ = false;
     bool rawInputRegistered_ = false;
     D2D1_POINT_2F virtualPos_{}; // canvas physical pixels, sub-pixel precise
     float winSpeedScale_ = 1.0f; // Windows pointer-speed multiplier latched on engage
@@ -295,6 +296,7 @@ private:
     ComPtr<IDCompositionTarget> dcompTarget_;
     ComPtr<IDCompositionVisual> rootVisual_;
     ComPtr<IDCompositionEffectGroup> dcompEffectGroup_;
+    ComPtr<IDCompositionColorMatrixEffect> dcompColorEffect_;
     ComPtr<ID2D1Bitmap1> swapChainBitmap_;
     ComPtr<ID2D1BitmapRenderTarget> inkTarget_;
 

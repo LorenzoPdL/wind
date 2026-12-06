@@ -40,7 +40,9 @@ constexpr UINT kCmdExit = 1005;
 // Activation chosen from the tray menu is deferred briefly so the menu's
 // fade-out animation is gone before the screen is captured.
 constexpr UINT_PTR kDeferredActivateTimerId = 1;
+constexpr UINT_PTR kDeferredSaveConfigTimerId = 2;
 constexpr UINT kMenuDismissDelayMs = 200;
+constexpr UINT kSaveConfigDebounceMs = 400;
 
 template <size_t N>
 void CopyTruncated(wchar_t (&destination)[N], const wchar_t* source)
@@ -494,6 +496,7 @@ void AppController::Shutdown()
     if (hwnd_ != nullptr) {
         KillTimer(hwnd_, kDeferredActivateTimerId);
     }
+    FlushPendingConfigSave();
     if (configPanelInitialized_) {
         configPanel_.HideImmediate();
     }
@@ -565,10 +568,10 @@ HANDLE AppController::GetFrameLatencyWaitableObject() const
     return canvasInitialized_ ? canvas_.GetFrameLatencyWaitableObject() : nullptr;
 }
 
-void AppController::FlushPendingCanvasRender(bool alreadyWaitedForLatency)
+void AppController::FlushPendingCanvasRender(bool alreadyWaitedForLatency, bool waitForLatency)
 {
     if (canvasInitialized_) {
-        canvas_.FlushPendingRender(alreadyWaitedForLatency);
+        canvas_.FlushPendingRender(alreadyWaitedForLatency, waitForLatency);
     }
 }
 
@@ -592,6 +595,7 @@ void AppController::ActivateFreeze()
     if (hwnd_ != nullptr) {
         KillTimer(hwnd_, kDeferredActivateTimerId);
     }
+    FlushPendingConfigSave();
 
     const MonitorInfo monitor = GetMonitorAtCursor();
     if (!monitor.IsValid()) {
@@ -694,6 +698,7 @@ void AppController::DeactivateFreeze()
     if (hwnd_ != nullptr) {
         KillTimer(hwnd_, kDeferredActivateTimerId);
     }
+    FlushPendingConfigSave();
     if (configPanelInitialized_ && configPanel_.IsVisible()) {
         configPanel_.Dismiss();
     }
@@ -832,6 +837,24 @@ void AppController::ApplyConfig(const AppConfig& config, bool persist)
         UpdateTrayTooltip();
     }
     if (persist) {
+        // Debounce UI-thread disk writes (MoveFileExW with MOVEFILE_WRITE_THROUGH)
+        // so wheel tweaks / toggles never stall subsequent ink input.
+        if (hwnd_ != nullptr && SetTimer(hwnd_, kDeferredSaveConfigTimerId, kSaveConfigDebounceMs, nullptr) != 0) {
+            configSavePending_ = true;
+        } else {
+            configSavePending_ = false;
+            SaveConfig(config_);
+        }
+    }
+}
+
+void AppController::FlushPendingConfigSave()
+{
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kDeferredSaveConfigTimerId);
+    }
+    if (configSavePending_) {
+        configSavePending_ = false;
         SaveConfig(config_);
     }
 }
@@ -1005,6 +1028,10 @@ LRESULT AppController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         }
+        if (wParam == kDeferredSaveConfigTimerId) {
+            FlushPendingConfigSave();
+            return 0;
+        }
         break;
 
     case WM_QUERYENDSESSION:
@@ -1013,6 +1040,7 @@ LRESULT AppController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_ENDSESSION:
         if (wParam != 0) {
             // The process may be terminated without returning to the message loop.
+            FlushPendingConfigSave();
             DeactivateFreeze();
             RemoveTrayIcon();
         }

@@ -759,7 +759,7 @@ bool RadialMenu::Show(const MonitorInfo& monitor,
     pressed_ = Hit{};
     wheelAccum_ = 0;
 
-    if (visible_ && swapChain_ && sameDevice && SameMonitor(monitor, monitor_)) {
+    if (visible_ && surface_ && sameDevice && SameMonitor(monitor, monitor_)) {
         // Already up (or fading out) on this monitor: keep the swap chain,
         // restart the entrance first (its first frame is fully transparent,
         // so moving the window cannot flash the old position), then move,
@@ -805,7 +805,7 @@ bool RadialMenu::Show(const MonitorInfo& monitor,
         if (backdropBitmap) {
             BakeBackdrop(backdropBitmap);
         }
-        if (!Render() || !StartMotion(kEnterFromScale, 1.0f, 0.0f, 1.0f, kEnterSeconds, true)) {
+        if (!Render(false) || !StartMotion(kEnterFromScale, 1.0f, 0.0f, 1.0f, kEnterSeconds, true)) {
             ReleaseResources();
             graphics_->TrimMemory();
             return false;
@@ -878,7 +878,7 @@ void RadialMenu::Dismiss() {
     if (!visible_ || dismissing_) {
         return;
     }
-    if (!hwnd_ || !swapChain_) {
+    if (!hwnd_ || !surface_) {
         HideImmediate();
         return;
     }
@@ -927,7 +927,7 @@ void RadialMenu::HideImmediate() {
         CursorManager::SetWindowClickThrough(hwnd_, false);
     }
 
-    const bool hadResources = swapChain_ || dcompTarget_;
+    const bool hadResources = surface_ || dcompTarget_;
     ReleaseResources();
     if (hadResources && graphics_) {
         graphics_->TrimMemory();
@@ -956,7 +956,7 @@ void RadialMenu::FinishDismiss() {
 void RadialMenu::UpdateState(const ToolState& state) {
     const bool changed = !SameVisualState(state, state_);
     state_ = state;
-    if (changed && visible_ && swapChain_) {
+    if (changed && visible_ && surface_) {
         Render();
     }
 }
@@ -969,7 +969,7 @@ void RadialMenu::UpdateConfig(const AppConfig& config) {
     const bool changed = !SameVisualConfig(next, config_);
     config_ = next; // non-visual fields are kept silently
     captureAffinity_.Apply(hwnd_, config_.showUiInCapture, L"RadialMenu");
-    if (changed && visible_ && swapChain_) {
+    if (changed && visible_ && surface_) {
         Render();
     }
 }
@@ -1038,42 +1038,26 @@ void RadialMenu::PlaceAt(POINT anchorScreenPt) {
 bool RadialMenu::AllocateResources() {
     ID2D1DeviceContext* context = graphics_->GetD2DContext();
     IDCompositionDevice* dcomp = graphics_->GetDCompDevice();
-
-    // 1. Small premultiplied-alpha composition swap chain.
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = swapWidth_;
-    desc.Height = swapHeight_;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.Stereo = FALSE;
-    desc.SampleDesc = { 1, 0 };
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    desc.Flags = 0;
-
-    HRESULT hr = graphics_->GetDXGIFactory()->CreateSwapChainForComposition(
-        graphics_->GetD3DDevice(), &desc, nullptr, &swapChain_);
-    if (FAILED(hr)) {
-        DebugLogHr(L"RadialMenu: CreateSwapChainForComposition", hr);
+    if (!context || !dcomp) {
         return false;
     }
 
-    // 2. D2D view of the back buffer.
-    ComPtr<IDXGISurface> backBuffer;
-    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    // 1. DirectComposition surface + offscreen D2D bitmap (avoids UI MPO/VRR side effects).
+    HRESULT hr = dcomp->CreateSurface(swapWidth_, swapHeight_, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      DXGI_ALPHA_MODE_PREMULTIPLIED, &surface_);
     if (FAILED(hr)) {
-        DebugLogHr(L"RadialMenu: IDXGISwapChain1::GetBuffer", hr);
+        DebugLogHr(L"RadialMenu: CreateSurface", hr);
         return false;
     }
+
+    // 2. Offscreen D2D render target (must remain drawable so PresentBitmapToDCompSurface can blit it).
     const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
-    hr = context->CreateBitmapFromDxgiSurface(backBuffer.Get(), &props, &backBitmap_);
+    hr = context->CreateBitmap(D2D1::SizeU(swapWidth_, swapHeight_), nullptr, 0, &props, &backBitmap_);
     if (FAILED(hr)) {
-        DebugLogHr(L"RadialMenu: CreateBitmapFromDxgiSurface", hr);
+        DebugLogHr(L"RadialMenu: CreateBitmap", hr);
         return false;
     }
 
@@ -1181,7 +1165,7 @@ bool RadialMenu::AllocateResources() {
         return false;
     }
 
-    hr = contentVisual_->SetContent(swapChain_.Get());
+    hr = contentVisual_->SetContent(surface_.Get());
     if (SUCCEEDED(hr)) {
         // The scale pivots on the disc centre, so the menu grows out of the cursor.
         hr = scaleTransform_->SetCenterX(centerX_);
@@ -1295,7 +1279,7 @@ void RadialMenu::ReleaseResources() {
     glassStops_.Reset();
     brush_.Reset();
     backBitmap_.Reset();
-    swapChain_.Reset();
+    surface_.Reset();
 }
 
 // Hub faces: Segoe UI Variable Text (classic Segoe UI fallback), Semibold
@@ -1807,8 +1791,8 @@ void RadialMenu::DrawHubText(ID2D1DeviceContext* context) {
     drawLine(secondary, secondaryFormat_.Get(), kSecondaryCenterOffsetDip, kSecondaryText, true);
 }
 
-bool RadialMenu::Render() {
-    if (!swapChain_ || !backBitmap_ || !brush_) {
+bool RadialMenu::Render(bool commit) {
+    if (!surface_ || !backBitmap_ || !brush_) {
         return false;
     }
     captureAffinity_.Apply(hwnd_, config_.showUiInCapture, L"RadialMenu");
@@ -2021,9 +2005,8 @@ bool RadialMenu::Render() {
         return false;
     }
 
-    hr = swapChain_->Present(0, 0);
-    if (FAILED(hr)) {
-        DebugLogHr(IsDeviceLostHr(hr) ? L"RadialMenu: Present (device lost)" : L"RadialMenu: Present", hr);
+    if (!graphics_->PresentBitmapToDCompSurface(surface_.Get(), backBitmap_.Get(), swapWidth_, swapHeight_,
+                                                commit, L"RadialMenu")) {
         return false;
     }
     ++presentCount_;
@@ -2098,7 +2081,7 @@ void RadialMenu::SetInteraction(Hit hovered, Hit pressed) {
     }
     hovered_ = hovered;
     pressed_ = pressed;
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
 }
@@ -2199,7 +2182,7 @@ void RadialMenu::CommitConfig(const AppConfig& next) {
         return; // e.g. already clamped at a limit
     }
     config_ = next;
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     // Copy both callbacks first: either may call Shutdown(), which clears callbacks_.
@@ -2445,7 +2428,7 @@ LRESULT RadialMenu::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             // Capture taken elsewhere mid-hold: stay open in tap mode; a
             // hovered hub now reads "Close".
             holdTracking_ = false;
-            if (hovered_.kind == HitKind::Hub && visible_ && !dismissing_ && swapChain_) {
+            if (hovered_.kind == HitKind::Hub && visible_ && !dismissing_ && surface_) {
                 Render();
             }
         }

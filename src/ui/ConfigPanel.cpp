@@ -933,7 +933,7 @@ bool ConfigPanel::Show(const MonitorInfo& monitor, const AppConfig& config, int 
 
     // Already up at the same spot: refresh in place, gliding back in if an
     // exit animation was in flight.
-    if (visible_ && swapChain_ && SameMonitor(monitor, monitor_) && FloatNearlyEqual(anchorTopYDip, anchorTopYDip_)) {
+    if (visible_ && surface_ && SameMonitor(monitor, monitor_) && FloatNearlyEqual(anchorTopYDip, anchorTopYDip_)) {
         if (dismissing_) {
             KillTimer(hwnd_, kExitTimerId);
             dismissing_ = false;
@@ -986,7 +986,7 @@ bool ConfigPanel::Show(const MonitorInfo& monitor, const AppConfig& config, int 
         BakeBackdrop(backdropBitmap);
     }
     // One present, then the centered scale/fade entrance (starts at opacity 0).
-    if (!Render() || !StartMotion(1.0f, 1.0f, true, false)) {
+    if (!Render(false) || !StartMotion(1.0f, 1.0f, true, false)) {
         ReleaseResources();
         graphics_->TrimMemory();
         return false;
@@ -1010,7 +1010,7 @@ void ConfigPanel::Dismiss() {
         return;
     }
     RemoveOutsideDismissHook();
-    if (!hwnd_ || !swapChain_) {
+    if (!hwnd_ || !surface_) {
         HideImmediate();
         return;
     }
@@ -1064,7 +1064,7 @@ void ConfigPanel::HideImmediate() {
         CursorManager::SetWindowClickThrough(hwnd_, false);
     }
 
-    const bool hadResources = swapChain_ || dcompTarget_;
+    const bool hadResources = surface_ || dcompTarget_;
     ReleaseResources();
     if (hadResources && graphics_) {
         graphics_->TrimMemory();
@@ -1103,7 +1103,7 @@ void ConfigPanel::UpdateConfig(const AppConfig& config, int activeColorIndex) {
     config_ = sanitized;
     editSlot_ = slot;
     SyncHsvFromPalette(slotChanged);
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
 }
@@ -1118,7 +1118,7 @@ void ConfigPanel::SelectTab(ConfigTab tab) {
     activeTab_ = index;
     hovered_ = -1;
     wheelTarget_ = -1;
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     if (const auto cb = callbacks_.onCursorRefresh) {
@@ -1271,40 +1271,21 @@ bool ConfigPanel::AllocateResources() {
         return false;
     }
 
-    // 1. Premultiplied-alpha composition swap chain.
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = swapWidth_;
-    desc.Height = swapHeight_;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.Stereo = FALSE;
-    desc.SampleDesc = { 1, 0 };
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    desc.Flags = 0;
-
-    HRESULT hr = graphics_->GetDXGIFactory()->CreateSwapChainForComposition(graphics_->GetD3DDevice(), &desc,
-                                                                            nullptr, &swapChain_);
+    // 1. DirectComposition surface (avoids UI MPO/VRR side effects and Present(0, 0) stalls).
+    HRESULT hr = dcomp->CreateSurface(swapWidth_, swapHeight_, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      DXGI_ALPHA_MODE_PREMULTIPLIED, &surface_);
     if (FAILED(hr)) {
-        DebugLogHr(L"ConfigPanel: CreateSwapChainForComposition", hr);
+        DebugLogHr(L"ConfigPanel: CreateSurface", hr);
         return false;
     }
 
-    // 2. D2D view of the back buffer.
-    ComPtr<IDXGISurface> backBuffer;
-    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr)) {
-        DebugLogHr(L"ConfigPanel: IDXGISwapChain1::GetBuffer", hr);
-        return false;
-    }
+    // 2. Offscreen D2D render target (must remain drawable so PresentBitmapToDCompSurface can blit it).
     const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-    hr = context->CreateBitmapFromDxgiSurface(backBuffer.Get(), &props, &backBitmap_);
+    hr = context->CreateBitmap(D2D1::SizeU(swapWidth_, swapHeight_), nullptr, 0, &props, &backBitmap_);
     if (FAILED(hr)) {
-        DebugLogHr(L"ConfigPanel: CreateBitmapFromDxgiSurface", hr);
+        DebugLogHr(L"ConfigPanel: CreateBitmap", hr);
         return false;
     }
 
@@ -1446,7 +1427,7 @@ bool ConfigPanel::AllocateResources() {
     }
 
     const D2D1_POINT_2F pivot = RectCenter(panelRect_);
-    hr = contentVisual_->SetContent(swapChain_.Get());
+    hr = contentVisual_->SetContent(surface_.Get());
     if (SUCCEEDED(hr)) {
         hr = contentVisual_->SetOffsetX(0.0f);
     }
@@ -1545,7 +1526,7 @@ void ConfigPanel::ReleaseResources() {
     glassStops_.Reset();
     brush_.Reset();
     backBitmap_.Reset();
-    swapChain_.Reset();
+    surface_.Reset();
 
     miniFormat_.Reset();
     captionFormat_.Reset();
@@ -1995,8 +1976,8 @@ bool ConfigPanel::StartMotion(float toScale, float toOpacity, bool easeOut, bool
 // Rendering
 // ============================================================================
 
-bool ConfigPanel::Render() {
-    if (!swapChain_ || !backBitmap_ || !brush_) {
+bool ConfigPanel::Render(bool commit) {
+    if (!surface_ || !backBitmap_ || !brush_) {
         return false;
     }
     // Every show and every edit (including this panel's own toggle) renders.
@@ -2023,9 +2004,8 @@ bool ConfigPanel::Render() {
         return false;
     }
 
-    hr = swapChain_->Present(0, 0);
-    if (FAILED(hr)) {
-        DebugLogHr(IsDeviceLostHr(hr) ? L"ConfigPanel: Present (device lost)" : L"ConfigPanel: Present", hr);
+    if (!graphics_->PresentBitmapToDCompSurface(surface_.Get(), backBitmap_.Get(), swapWidth_, swapHeight_,
+                                                commit, L"ConfigPanel")) {
         return false;
     }
     ++presentCount_;
@@ -3229,7 +3209,7 @@ void ConfigPanel::SetHover(int control) {
     const auto drawn = [](int id) { return id >= 0 && id != kCtlHeader; };
     const bool repaint = drawn(control) || drawn(hovered_);
     hovered_ = control;
-    if (repaint && visible_ && swapChain_) {
+    if (repaint && visible_ && surface_) {
         Render();
     }
 }
@@ -3299,7 +3279,7 @@ bool ConfigPanel::UpdateControlDrag(POINT clientPt) {
         }
     }
 
-    if (visualChanged && visible_ && swapChain_) {
+    if (visualChanged && visible_ && surface_) {
         Render();
     }
     if (configChanged) {
@@ -3319,7 +3299,7 @@ void ConfigPanel::EndDrag(bool commit) {
     if (!wasControl) {
         return;
     }
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     if (commit && config_ != dragStartConfig_) {
@@ -3540,7 +3520,7 @@ bool ConfigPanel::BeginEdit(int field) {
     editSelectAll_ = true;
     hookPhase_ = HookPhase::Editing;
     UpdateCaptureNotification();
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     return true;
@@ -3559,7 +3539,7 @@ void ConfigPanel::EndEdit(bool commit) {
     UpdateCaptureNotification();
 
     const bool changed = commit && ApplyEditValue(field, text);
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     if (changed) {
@@ -3670,7 +3650,7 @@ bool ConfigPanel::BeginRecording(int slot) {
     recordHint_ = RecordHint::None;
     hookPhase_ = HookPhase::Recording;
     UpdateCaptureNotification();
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     return true;
@@ -3684,7 +3664,7 @@ void ConfigPanel::EndRecording() {
     recordHint_ = RecordHint::None;
     ReleaseInputHooks();
     UpdateCaptureNotification();
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     if (const auto cb = callbacks_.onCursorRefresh) {
@@ -3726,7 +3706,7 @@ void ConfigPanel::OnRecordedInput(WPARAM op, LPARAM payload) {
         if (hwnd_) {
             KillTimer(hwnd_, kDrainTimerId);
         }
-        if (visible_ && swapChain_) {
+        if (visible_ && surface_) {
             Render();
         }
     };
@@ -3853,7 +3833,7 @@ void ConfigPanel::CancelInputCapture() {
     wheelAccum_ = 0;
     RemoveInputHooks();
     UpdateCaptureNotification();
-    if (had && visible_ && swapChain_ && !dismissing_) {
+    if (had && visible_ && surface_ && !dismissing_) {
         Render();
     }
 }
@@ -4227,7 +4207,7 @@ LRESULT ConfigPanel::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case kEditDeselect: editSelectAll_ = false; break;
         default: return 0;
         }
-        if (visible_ && swapChain_) {
+        if (visible_ && surface_) {
             Render();
         }
         return 0;
@@ -4336,7 +4316,7 @@ LRESULT ConfigPanel::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         const bool changed = pressed >= 0 || hit != hovered_;
         hovered_ = hit;
-        if (changed && visible_ && swapChain_) {
+        if (changed && visible_ && surface_) {
             Render();
         }
         if (pressed >= 0 && pressed == hit && !dismissing_) {
@@ -4350,7 +4330,7 @@ LRESULT ConfigPanel::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             EndDrag(true);
         } else if (pressed_ >= 0) {
             pressed_ = -1;
-            if (visible_ && swapChain_) {
+            if (visible_ && surface_) {
                 Render();
             }
         }
