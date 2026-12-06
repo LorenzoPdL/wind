@@ -28,6 +28,13 @@ enum class SelectionHandle : uint8_t {
     BottomLeft,
 };
 
+enum class SnapKind : uint8_t {
+    None,
+    Endpoint,
+    Midpoint,
+    Edge,
+};
+
 // Batched drawing pipeline with a pure-vector undo history.
 //
 // Pointer input is only recorded here; nothing touches the GPU until the
@@ -129,6 +136,7 @@ public:
     size_t GetStrokeCount() const noexcept;
     const std::vector<Stroke>& GetCompletedStrokes() const noexcept { return completedStrokes_; }
     bool HasSnapIndicator() const noexcept { return snapIndicatorVisible_; }
+    SnapKind SnapIndicatorKind() const noexcept { return snapIndicatorKind_; }
     D2D1_POINT_2F SnapIndicatorPosition() const noexcept { return snapIndicatorPos_; }
 
     // Lasso selection & stroke clipboard. Offsets are physical pixels; every
@@ -261,10 +269,12 @@ private:
     void RefreshEraserRing();
     float EraserRingRadius() const noexcept;
     bool FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
-                        const D2D1_POINT_2F* excludePoint = nullptr) const noexcept;
-    D2D1_POINT_2F ResolveActiveShapeEnd(bool* outSnapped = nullptr) const noexcept;
+                        const D2D1_POINT_2F* excludePoint = nullptr,
+                        SnapKind* outKind = nullptr) const noexcept;
+    D2D1_POINT_2F ResolveActiveShapeEnd(SnapKind* outKind = nullptr) const noexcept;
     void RefreshSnapIndicator();
-    void DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const;
+    void DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush,
+                           ID2D1StrokeStyle* roundStyle) const;
     void RefreshVirtualCursor();
     D2D1_RECT_F VirtualCursorBounds() const noexcept;
     void DrawVirtualCursor(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const;
@@ -334,8 +344,9 @@ private:
     D2D1_RECT_F ringBounds_{};
     bool ringValid_ = false;
 
-    // Shape endpoint snap indicator (hover before click, or active endPoint during drag).
+    // Shape endpoint / midpoint / edge snap indicator (hover before click, or active endPoint during drag).
     D2D1_POINT_2F snapIndicatorPos_{};
+    SnapKind snapIndicatorKind_ = SnapKind::None;
     bool snapIndicatorVisible_ = false;
     D2D1_RECT_F snapIndicatorBounds_{};
     bool snapIndicatorValid_ = false;

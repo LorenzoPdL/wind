@@ -2297,7 +2297,7 @@ void ConfigPanel::DrawShapesTab(ID2D1DeviceContext* context) {
     DrawToggle(context, kCtlDashedToggle, L"Dashed Stroke", config_.shapeDashed);
     DrawSlider(context, kCtlCornerRadius, L"Rectangle Corner Radius");
     DrawToggle(context, kCtlDoubleArrowToggle, L"Double-Headed Arrows", config_.arrowDoubleHeaded);
-    DrawToggle(context, kCtlSnapToggle, L"Snap Shapes to Endpoints", config_.shapeSnapEnabled);
+    DrawToggle(context, kCtlSnapToggle, L"Shape Snapping", config_.shapeSnapEnabled);
     DrawSlider(context, kCtlSnapRadius, L"Snap Radius");
 
     // Live vector preview strip.

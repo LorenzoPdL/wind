@@ -1616,7 +1616,52 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         CHECK(ellipseSnapLine.points[0].x == 450.0f);
         CHECK(ellipseSnapLine.points[0].y == 400.0f);
 
-        // 7. Freehand Pen stroke is NOT a snap target.
+        // 7. Halfway (midpoint) anchor & continuous edge snapping (2/3 of a line, rect side, ellipse outline).
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 450.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 450.0f), false);
+        // Midpoint is (200, 450).
+        engine.UpdateCursor(D2D1::Point2F(204.0f, 454.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorKind() == wind::SnapKind::Midpoint);
+        CHECK(engine.SnapIndicatorPosition().x == 200.0f);
+        CHECK(engine.SnapIndicatorPosition().y == 450.0f);
+
+        // 2/3 along the line (~233, 450): outside midpoint/endpoint radius, snaps to edge.
+        engine.UpdateCursor(D2D1::Point2F(233.0f, 455.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorKind() == wind::SnapKind::Edge);
+        CHECK(std::fabs(engine.SnapIndicatorPosition().x - 233.0f) < 0.01f);
+        CHECK(std::fabs(engine.SnapIndicatorPosition().y - 450.0f) < 0.01f);
+        engine.BeginStroke(D2D1::Point2F(233.0f, 455.0f), false);
+        engine.EndStroke(D2D1::Point2F(233.0f, 520.0f), false);
+        const auto& twoThirdsLine = engine.GetCompletedStrokes().back();
+        CHECK(std::fabs(twoThirdsLine.points[0].x - 233.0f) < 0.01f);
+        CHECK(std::fabs(twoThirdsLine.points[0].y - 450.0f) < 0.01f);
+
+        // Rectangle (400, 200)-(500, 300): top edge midpoint is (450, 200), right edge at y=275 is (500, 275).
+        engine.UpdateCursor(D2D1::Point2F(453.0f, 204.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorKind() == wind::SnapKind::Midpoint);
+        CHECK(engine.SnapIndicatorPosition().x == 450.0f);
+        CHECK(engine.SnapIndicatorPosition().y == 200.0f);
+
+        engine.UpdateCursor(D2D1::Point2F(504.0f, 275.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorKind() == wind::SnapKind::Edge);
+        CHECK(std::fabs(engine.SnapIndicatorPosition().x - 500.0f) < 0.01f);
+        CHECK(std::fabs(engine.SnapIndicatorPosition().y - 275.0f) < 0.01f);
+
+        // Circle (400, 400)-(500, 500) center (450, 450) r=50: point near 45 deg snaps onto perimeter.
+        const float diag = 50.0f * 0.70710678f;
+        engine.UpdateCursor(D2D1::Point2F(450.0f + diag + 3.0f, 450.0f + diag + 3.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorKind() == wind::SnapKind::Edge);
+        const float distFromCenter = std::hypot(engine.SnapIndicatorPosition().x - 450.0f,
+                                                engine.SnapIndicatorPosition().y - 450.0f);
+        CHECK(std::fabs(distFromCenter - 50.0f) < 0.05f);
+
+        // 8. Freehand Pen stroke is NOT a snap target.
         engine.SetTool(wind::ToolType::Pen);
         engine.BeginStroke(D2D1::Point2F(700.0f, 500.0f), false);
         engine.EndStroke(D2D1::Point2F(750.0f, 500.0f), false);

@@ -77,8 +77,10 @@ constexpr float kVirtualCursorPad = 2.0f;
 constexpr D2D1_COLOR_F kCursorRimColor{ 0.0f, 0.0f, 0.0f, 0.9f };
 constexpr D2D1_COLOR_F kCursorCoreColor{ 1.0f, 1.0f, 1.0f, 1.0f };
 
-// Shape endpoint snap indicator (DIP, scaled by monitor DPI).
+// Shape endpoint / midpoint / edge snap indicator (DIP, scaled by monitor DPI).
 constexpr float kSnapIndicatorRadiusDip = 5.5f;
+constexpr float kSnapIndicatorMidpointRadiusDip = 6.5f;
+constexpr float kSnapIndicatorEdgeRadiusDip = 4.5f;
 constexpr float kSnapIndicatorRingWidthDip = 2.0f;
 constexpr float kSnapIndicatorHaloWidthDip = 4.0f;
 constexpr float kSnapIndicatorDotDip = 2.0f;
@@ -299,9 +301,14 @@ D2D1_POINT_2F ResolveShapeEnd(ToolType tool, D2D1_POINT_2F start, D2D1_POINT_2F 
     }
 }
 
-// Writes the snap anchor points of a completed shape stroke into `out` and
-// returns the count (0 for non-shape or incomplete strokes).
-size_t CollectShapeSnapAnchors(const Stroke& s, std::array<D2D1_POINT_2F, 4>& out) noexcept
+struct ShapeSnapAnchor {
+    D2D1_POINT_2F pt{};
+    SnapKind kind = SnapKind::Endpoint;
+};
+
+// Writes the discrete snap anchor points of a completed shape stroke into `out`
+// (endpoints/corners, halfway midpoints, ellipse cardinals) and returns the count.
+size_t CollectShapeSnapAnchors(const Stroke& s, std::array<ShapeSnapAnchor, 8>& out) noexcept
 {
     if (s.points.size() < 2) {
         return 0;
@@ -311,19 +318,26 @@ size_t CollectShapeSnapAnchors(const Stroke& s, std::array<D2D1_POINT_2F, 4>& ou
     switch (s.tool) {
     case ToolType::Line:
     case ToolType::Arrow:
-        out[0] = a;
-        out[1] = b;
-        return 2;
+        out[0] = { a, SnapKind::Endpoint };
+        out[1] = { b, SnapKind::Endpoint };
+        out[2] = { Mid(a, b), SnapKind::Midpoint };
+        return 3;
     case ToolType::Rectangle: {
         const float l = std::min(a.x, b.x);
         const float r = std::max(a.x, b.x);
         const float t = std::min(a.y, b.y);
         const float bt = std::max(a.y, b.y);
-        out[0] = D2D1::Point2F(l, t);
-        out[1] = D2D1::Point2F(r, t);
-        out[2] = D2D1::Point2F(r, bt);
-        out[3] = D2D1::Point2F(l, bt);
-        return 4;
+        const float cx = (l + r) * 0.5f;
+        const float cy = (t + bt) * 0.5f;
+        out[0] = { D2D1::Point2F(l, t), SnapKind::Endpoint };
+        out[1] = { D2D1::Point2F(r, t), SnapKind::Endpoint };
+        out[2] = { D2D1::Point2F(r, bt), SnapKind::Endpoint };
+        out[3] = { D2D1::Point2F(l, bt), SnapKind::Endpoint };
+        out[4] = { D2D1::Point2F(cx, t), SnapKind::Midpoint };
+        out[5] = { D2D1::Point2F(r, cy), SnapKind::Midpoint };
+        out[6] = { D2D1::Point2F(cx, bt), SnapKind::Midpoint };
+        out[7] = { D2D1::Point2F(l, cy), SnapKind::Midpoint };
+        return 8;
     }
     case ToolType::Ellipse: {
         const float l = std::min(a.x, b.x);
@@ -332,14 +346,109 @@ size_t CollectShapeSnapAnchors(const Stroke& s, std::array<D2D1_POINT_2F, 4>& ou
         const float bt = std::max(a.y, b.y);
         const float cx = (l + r) * 0.5f;
         const float cy = (t + bt) * 0.5f;
-        out[0] = D2D1::Point2F(cx, t);
-        out[1] = D2D1::Point2F(r, cy);
-        out[2] = D2D1::Point2F(cx, bt);
-        out[3] = D2D1::Point2F(l, cy);
+        out[0] = { D2D1::Point2F(cx, t), SnapKind::Endpoint };
+        out[1] = { D2D1::Point2F(r, cy), SnapKind::Endpoint };
+        out[2] = { D2D1::Point2F(cx, bt), SnapKind::Endpoint };
+        out[3] = { D2D1::Point2F(l, cy), SnapKind::Endpoint };
         return 4;
     }
     default:
         return 0;
+    }
+}
+
+D2D1_POINT_2F ClosestPointOnSegment(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
+{
+    const float vx = b.x - a.x;
+    const float vy = b.y - a.y;
+    const float lenSq = vx * vx + vy * vy;
+    if (lenSq <= 1e-6f) {
+        return a;
+    }
+    const float t = std::clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq, 0.0f, 1.0f);
+    return D2D1::Point2F(a.x + t * vx, a.y + t * vy);
+}
+
+// Projects `p` onto the axis-aligned ellipse (cx, cy, rx, ry) using 4 Newton
+// iterations on the angle parameter in the first quadrant by symmetry.
+D2D1_POINT_2F ClosestPointOnEllipse(D2D1_POINT_2F p, float cx, float cy, float rx, float ry) noexcept
+{
+    if (rx <= 1e-3f && ry <= 1e-3f) {
+        return D2D1::Point2F(cx, cy);
+    }
+    if (rx <= 1e-3f) {
+        return D2D1::Point2F(cx, std::clamp(p.y, cy - ry, cy + ry));
+    }
+    if (ry <= 1e-3f) {
+        return D2D1::Point2F(std::clamp(p.x, cx - rx, cx + rx), cy);
+    }
+    const float sx = (p.x < cx) ? -1.0f : 1.0f;
+    const float sy = (p.y < cy) ? -1.0f : 1.0f;
+    const float px = std::fabs(p.x - cx);
+    const float py = std::fabs(p.y - cy);
+    float t = (px == 0.0f && py == 0.0f) ? 0.0f : std::atan2(ry * py, rx * px);
+    const float e2 = rx * rx - ry * ry;
+    for (int iter = 0; iter < 4; ++iter) {
+        const float ct = std::cos(t);
+        const float st = std::sin(t);
+        const float f = e2 * ct * st - rx * px * st + ry * py * ct;
+        const float df = e2 * (ct * ct - st * st) - rx * px * ct - ry * py * st;
+        if (std::fabs(df) < 1e-6f) {
+            break;
+        }
+        t = std::clamp(t - f / df, 0.0f, std::numbers::pi_v<float> * 0.5f);
+    }
+    return D2D1::Point2F(cx + sx * rx * std::cos(t), cy + sy * ry * std::sin(t));
+}
+
+bool ClosestPointOnShapeEdge(const Stroke& s, D2D1_POINT_2F p, D2D1_POINT_2F& outClosest) noexcept
+{
+    if (s.points.size() < 2) {
+        return false;
+    }
+    const D2D1_POINT_2F a = s.points.front();
+    const D2D1_POINT_2F b = s.points.back();
+    switch (s.tool) {
+    case ToolType::Line:
+    case ToolType::Arrow:
+        outClosest = ClosestPointOnSegment(p, a, b);
+        return true;
+    case ToolType::Rectangle: {
+        const float l = std::min(a.x, b.x);
+        const float r = std::max(a.x, b.x);
+        const float t = std::min(a.y, b.y);
+        const float bt = std::max(a.y, b.y);
+        const std::array<D2D1_POINT_2F, 4> corners{
+            D2D1::Point2F(l, t),
+            D2D1::Point2F(r, t),
+            D2D1::Point2F(r, bt),
+            D2D1::Point2F(l, bt),
+        };
+        float bestDistSq = std::numeric_limits<float>::max();
+        D2D1_POINT_2F best{};
+        for (size_t i = 0; i < 4; ++i) {
+            const D2D1_POINT_2F cand = ClosestPointOnSegment(p, corners[i], corners[(i + 1) % 4]);
+            const float dx = cand.x - p.x;
+            const float dy = cand.y - p.y;
+            const float dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = cand;
+            }
+        }
+        outClosest = best;
+        return true;
+    }
+    case ToolType::Ellipse: {
+        const float l = std::min(a.x, b.x);
+        const float r = std::max(a.x, b.x);
+        const float t = std::min(a.y, b.y);
+        const float bt = std::max(a.y, b.y);
+        outClosest = ClosestPointOnEllipse(p, (l + r) * 0.5f, (t + bt) * 0.5f, (r - l) * 0.5f, (bt - t) * 0.5f);
+        return true;
+    }
+    default:
+        return false;
     }
 }
 
@@ -1732,6 +1841,7 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     cursorVisible_ = false;
     hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorKind_ = SnapKind::None;
     snapIndicatorVisible_ = false;
     snapIndicatorValid_ = false;
 
@@ -1786,6 +1896,7 @@ void StrokeEngine::PauseSession()
     cursorVisible_ = false;
     hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorKind_ = SnapKind::None;
     snapIndicatorVisible_ = false;
     snapIndicatorValid_ = false;
 
@@ -1850,6 +1961,7 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     cursorVisible_ = false;
     hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorKind_ = SnapKind::None;
     snapIndicatorVisible_ = false;
     snapIndicatorValid_ = false;
 
@@ -2576,7 +2688,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
     }
 
     if (snapIndicatorVisible_) {
-        DrawSnapIndicator(canvasContext, brush.Get());
+        DrawSnapIndicator(canvasContext, brush.Get(), dc.style);
     }
 
     // Topmost: the software cursor sits above ink, previews and the ring.
@@ -4459,18 +4571,37 @@ float StrokeEngine::EraserRingRadius() const noexcept
 }
 
 bool StrokeEngine::FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
-                                  const D2D1_POINT_2F* excludePoint) const noexcept
+                                  const D2D1_POINT_2F* excludePoint,
+                                  SnapKind* outKind) const noexcept
 {
+    if (outKind != nullptr) {
+        *outKind = SnapKind::None;
+    }
     if (!config_.shapeSnapEnabled || completedStrokes_.empty()) {
         return false;
     }
     const float radius = config_.shapeSnapRadiusDip * SanitizeScale(dpiScale_);
     const float radiusSq = radius * radius;
-    float bestDistSq = radiusSq + 1.0f;
-    D2D1_POINT_2F best{};
-    bool found = false;
 
-    std::array<D2D1_POINT_2F, 4> anchors{};
+    // Two-tier snap priority: discrete anchors (endpoints, corners, midpoints,
+    // cardinals) always beat continuous edges so the cursor locks cleanly onto
+    // exact vertices and halfway marks before sliding along an outline.
+    float bestAnchorDistSq = radiusSq + 1.0f;
+    D2D1_POINT_2F bestAnchor{};
+    SnapKind bestAnchorKind = SnapKind::None;
+    bool foundAnchor = false;
+
+    float bestEdgeDistSq = radiusSq + 1.0f;
+    D2D1_POINT_2F bestEdge{};
+    bool foundEdge = false;
+
+    const auto isExcluded = [excludePoint](D2D1_POINT_2F candidate) noexcept {
+        return excludePoint != nullptr &&
+               std::fabs(candidate.x - excludePoint->x) < kSnapSelfExcludeEps &&
+               std::fabs(candidate.y - excludePoint->y) < kSnapSelfExcludeEps;
+    };
+
+    std::array<ShapeSnapAnchor, 8> anchors{};
     for (size_t i = completedStrokes_.size(); i > 0; --i) {
         const Stroke& s = completedStrokes_[i - 1];
         if (!IsShapeTool(s.tool)) {
@@ -4483,39 +4614,63 @@ bool StrokeEngine::FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
         }
         const size_t count = CollectShapeSnapAnchors(s, anchors);
         for (size_t k = 0; k < count; ++k) {
-            const D2D1_POINT_2F anchor = anchors[k];
-            if (excludePoint != nullptr &&
-                std::fabs(anchor.x - excludePoint->x) < kSnapSelfExcludeEps &&
-                std::fabs(anchor.y - excludePoint->y) < kSnapSelfExcludeEps) {
+            const ShapeSnapAnchor& anchor = anchors[k];
+            if (isExcluded(anchor.pt)) {
                 continue;
             }
-            const float dx = anchor.x - pt.x;
-            const float dy = anchor.y - pt.y;
+            const float dx = anchor.pt.x - pt.x;
+            const float dy = anchor.pt.y - pt.y;
             const float distSq = dx * dx + dy * dy;
-            if (distSq <= radiusSq && distSq < bestDistSq) {
-                bestDistSq = distSq;
-                best = anchor;
-                found = true;
+            if (distSq <= radiusSq && distSq < bestAnchorDistSq) {
+                bestAnchorDistSq = distSq;
+                bestAnchor = anchor.pt;
+                bestAnchorKind = anchor.kind;
+                foundAnchor = true;
+            }
+        }
+        if (!foundAnchor) {
+            D2D1_POINT_2F edgePt{};
+            if (ClosestPointOnShapeEdge(s, pt, edgePt) && !isExcluded(edgePt)) {
+                const float dx = edgePt.x - pt.x;
+                const float dy = edgePt.y - pt.y;
+                const float distSq = dx * dx + dy * dy;
+                if (distSq <= radiusSq && distSq < bestEdgeDistSq) {
+                    bestEdgeDistSq = distSq;
+                    bestEdge = edgePt;
+                    foundEdge = true;
+                }
             }
         }
     }
 
-    if (found) {
-        outTarget = best;
+    if (foundAnchor) {
+        outTarget = bestAnchor;
+        if (outKind != nullptr) {
+            *outKind = bestAnchorKind;
+        }
+        return true;
     }
-    return found;
+    if (foundEdge) {
+        outTarget = bestEdge;
+        if (outKind != nullptr) {
+            *outKind = SnapKind::Edge;
+        }
+        return true;
+    }
+    return false;
 }
 
-D2D1_POINT_2F StrokeEngine::ResolveActiveShapeEnd(bool* outSnapped) const noexcept
+D2D1_POINT_2F StrokeEngine::ResolveActiveShapeEnd(SnapKind* outKind) const noexcept
 {
-    if (outSnapped != nullptr) {
-        *outSnapped = false;
+    if (outKind != nullptr) {
+        *outKind = SnapKind::None;
     }
     if (!shiftHeld_ && !altHeld_) {
         D2D1_POINT_2F target{};
-        if (FindSnapTarget(currentPoint_, target, &startPoint_)) {
-            if (outSnapped != nullptr) {
-                *outSnapped = true;
+        SnapKind kind = SnapKind::None;
+        if (FindSnapTarget(currentPoint_, target, &startPoint_, &kind)) {
+            if (outKind != nullptr) {
+                *outKind = kind;
             }
             return target;
         }
@@ -4527,17 +4682,17 @@ void StrokeEngine::RefreshSnapIndicator()
 {
     bool show = false;
     D2D1_POINT_2F pos{};
+    SnapKind kind = SnapKind::None;
     if (drawing_) {
         if (IsShapeTool(activeStroke_.tool)) {
-            bool snapped = false;
-            const D2D1_POINT_2F resolved = ResolveActiveShapeEnd(&snapped);
-            if (snapped) {
+            const D2D1_POINT_2F resolved = ResolveActiveShapeEnd(&kind);
+            if (kind != SnapKind::None) {
                 show = true;
                 pos = resolved;
             }
         }
     } else if (cursorVisible_ && IsShapeTool(state_.tool) && !hoverAltHeld_) {
-        if (FindSnapTarget(cursorPos_, pos, nullptr)) {
+        if (FindSnapTarget(cursorPos_, pos, nullptr, &kind)) {
             show = true;
         }
     }
@@ -4545,9 +4700,13 @@ void StrokeEngine::RefreshSnapIndicator()
     D2D1_RECT_F next{};
     if (show) {
         const float s = SanitizeScale(dpiScale_);
-        const float r = (kSnapIndicatorRadiusDip + kSnapIndicatorHaloWidthDip * 0.5f) * s + kDirtyExtraPad;
+        const float glyphRadius = (kind == SnapKind::Midpoint) ? kSnapIndicatorMidpointRadiusDip
+                                  : (kind == SnapKind::Edge)   ? kSnapIndicatorEdgeRadiusDip
+                                                               : kSnapIndicatorRadiusDip;
+        const float r = (glyphRadius + kSnapIndicatorHaloWidthDip * 0.5f) * s + kDirtyExtraPad;
         next = D2D1::RectF(pos.x - r, pos.y - r, pos.x + r, pos.y + r);
-        if (snapIndicatorValid_ && snapIndicatorVisible_ && RectEquals(next, snapIndicatorBounds_)) {
+        if (snapIndicatorValid_ && snapIndicatorVisible_ && snapIndicatorKind_ == kind &&
+            RectEquals(next, snapIndicatorBounds_)) {
             snapIndicatorPos_ = pos;
             return;
         }
@@ -4559,22 +4718,50 @@ void StrokeEngine::RefreshSnapIndicator()
         AddDirty(next);
     }
     snapIndicatorPos_ = pos;
+    snapIndicatorKind_ = show ? kind : SnapKind::None;
     snapIndicatorVisible_ = show;
     snapIndicatorBounds_ = next;
     snapIndicatorValid_ = show;
 }
 
-void StrokeEngine::DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const
+void StrokeEngine::DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush,
+                                     ID2D1StrokeStyle* roundStyle) const
 {
     const float s = SanitizeScale(dpiScale_);
-    const D2D1_ELLIPSE ring = D2D1::Ellipse(snapIndicatorPos_, kSnapIndicatorRadiusDip * s, kSnapIndicatorRadiusDip * s);
+    if (snapIndicatorKind_ == SnapKind::Midpoint) {
+        // Diamond glyph for halfway (midpoint) anchors.
+        const float r = kSnapIndicatorMidpointRadiusDip * s;
+        const std::array<D2D1_POINT_2F, 4> v{
+            D2D1::Point2F(snapIndicatorPos_.x, snapIndicatorPos_.y - r),
+            D2D1::Point2F(snapIndicatorPos_.x + r, snapIndicatorPos_.y),
+            D2D1::Point2F(snapIndicatorPos_.x, snapIndicatorPos_.y + r),
+            D2D1::Point2F(snapIndicatorPos_.x - r, snapIndicatorPos_.y),
+        };
+        brush->SetColor(kSnapIndicatorHaloColor);
+        for (size_t i = 0; i < 4; ++i) {
+            context->DrawLine(v[i], v[(i + 1) % 4], brush, kSnapIndicatorHaloWidthDip * s, roundStyle);
+        }
+        brush->SetColor(kSnapIndicatorRingColor);
+        for (size_t i = 0; i < 4; ++i) {
+            context->DrawLine(v[i], v[(i + 1) % 4], brush, kSnapIndicatorRingWidthDip * s, roundStyle);
+        }
+        const float dotR = kSnapIndicatorDotDip * s;
+        brush->SetColor(kSnapIndicatorDotColor);
+        context->FillEllipse(D2D1::Ellipse(snapIndicatorPos_, dotR, dotR), brush);
+        return;
+    }
+
+    const float r = (snapIndicatorKind_ == SnapKind::Edge ? kSnapIndicatorEdgeRadiusDip : kSnapIndicatorRadiusDip) * s;
+    const D2D1_ELLIPSE ring = D2D1::Ellipse(snapIndicatorPos_, r, r);
     brush->SetColor(kSnapIndicatorHaloColor);
     context->DrawEllipse(ring, brush, kSnapIndicatorHaloWidthDip * s);
     brush->SetColor(kSnapIndicatorRingColor);
     context->DrawEllipse(ring, brush, kSnapIndicatorRingWidthDip * s);
-    const float dotR = kSnapIndicatorDotDip * s;
-    brush->SetColor(kSnapIndicatorDotColor);
-    context->FillEllipse(D2D1::Ellipse(snapIndicatorPos_, dotR, dotR), brush);
+    if (snapIndicatorKind_ != SnapKind::Edge) {
+        const float dotR = kSnapIndicatorDotDip * s;
+        brush->SetColor(kSnapIndicatorDotColor);
+        context->FillEllipse(D2D1::Ellipse(snapIndicatorPos_, dotR, dotR), brush);
+    }
 }
 
 D2D1_RECT_F StrokeEngine::VirtualCursorBounds() const noexcept
