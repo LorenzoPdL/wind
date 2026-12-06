@@ -1,5 +1,7 @@
 #include "StrokeEngine.h"
 
+#include <d2d1effects.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -93,13 +95,33 @@ constexpr float kSelectionHaloDip = 3.5f;
 constexpr float kSelectionCornerArmDip = 11.0f;
 constexpr float kSelectionCornerWidthDip = 3.0f;
 constexpr float kLassoLineDip = 1.5f;
-constexpr float kSelectionTintAlpha = 0.07f;
+constexpr float kSelectionTintAlpha = 0.04f; // subtle: the per-stroke aura carries the selection cue
 constexpr float kLassoFillAlpha = 0.10f;
-constexpr std::array<float, 2> kSelectionDashPattern{ 4.0f, 3.0f }; // in line widths
+constexpr std::array<float, 2> kSelectionDashPattern{ 4.0f, 3.0f }; // lasso loop marching ants (line widths)
+// Dashed selection box: phase-locked dark halo + accent dashes (equal period).
+constexpr std::array<float, 2> kSelectionBoxDashPattern{ 4.5f, 4.5f };
+constexpr std::array<float, 2> kSelectionBoxHaloDashPattern{
+    kSelectionBoxDashPattern[0] * (kSelectionBorderDip / kSelectionHaloDip),
+    kSelectionBoxDashPattern[1] * (kSelectionBorderDip / kSelectionHaloDip),
+};
 constexpr D2D1_COLOR_F kSelectionAccent{ 0.039f, 0.518f, 1.0f, 1.0f }; // #0A84FF
 constexpr D2D1_COLOR_F kSelectionGlow{ 0.392f, 0.824f, 1.0f, 1.0f };   // #64D2FF
+constexpr D2D1_COLOR_F kPreSelectGlow{ 0.620f, 0.910f, 1.0f, 1.0f };   // #9EE8FF
 constexpr D2D1_COLOR_F kSelectionHalo{ 0.0f, 0.0f, 0.0f, 0.35f };
 constexpr D2D1_COLOR_F kLassoCore{ 1.0f, 1.0f, 1.0f, 0.95f };
+constexpr D2D1_COLOR_F kAuraMaskColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+// Per-stroke aura around selected and live pre-selected strokes.
+constexpr float kSelectionAuraDilateDip = 2.0f;
+constexpr float kSelectionAuraOuterSigmaDip = 3.5f;
+constexpr float kSelectionAuraInnerSigmaDip = 1.2f;
+constexpr float kSelectionAuraPadDip = 15.0f; // >= dilate + 3 * outer sigma + AA margin
+constexpr float kSelectionAuraOuterAlpha = 0.85f;
+constexpr float kSelectionAuraInnerAlpha = 0.95f;
+constexpr float kPreSelectAuraDilateDip = 1.5f;
+constexpr float kPreSelectAuraOuterSigmaDip = 3.0f;
+constexpr float kPreSelectAuraInnerSigmaDip = 1.1f;
+constexpr float kPreSelectAuraOuterAlpha = 0.65f;
+constexpr float kPreSelectAuraInnerAlpha = 0.80f;
 // A dragged group larger than this (strokes far off the canvas) is drawn
 // directly each frame instead of through a cached bitmap of that size.
 constexpr float kDragCacheMaxCanvasAreas = 2.0f;
@@ -638,7 +660,7 @@ D2D1_RECT_F NormalizedRect(D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
 
 // Rectangle (sharp or rounded), optional translucent fill under the outline.
 void DrawRectangleShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b,
-                        ID2D1StrokeStyle* outlineStyle)
+                        ID2D1StrokeStyle* outlineStyle, bool opaqueMask = false)
 {
     const D2D1_RECT_F rect = NormalizedRect(a, b);
     const bool rounded = s.cornerRadius > kMinCornerRadius;
@@ -647,13 +669,13 @@ void DrawRectangleShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a,
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
 
     if (s.filled) {
-        dc.brush->SetColor(WithAlpha(s.color, s.fillAlpha));
+        dc.brush->SetColor(opaqueMask ? kAuraMaskColor : WithAlpha(s.color, s.fillAlpha));
         if (rounded) {
             dc.target->FillRoundedRectangle(rr, dc.brush);
         } else {
             dc.target->FillRectangle(rect, dc.brush);
         }
-        dc.brush->SetColor(s.color);
+        dc.brush->SetColor(opaqueMask ? kAuraMaskColor : s.color);
     }
     if (rounded) {
         // D2D strokes rounded rectangles differently when an axis-aligned clip
@@ -688,7 +710,7 @@ void DrawRectangleShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a,
 
 // Ellipse inscribed in the box spanned by a and b, optional translucent fill.
 void DrawEllipseShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b,
-                      ID2D1StrokeStyle* outlineStyle)
+                      ID2D1StrokeStyle* outlineStyle, bool opaqueMask = false)
 {
     const D2D1_POINT_2F center = Mid(a, b);
     const float rx = std::fabs(b.x - a.x) * 0.5f;
@@ -699,9 +721,9 @@ void DrawEllipseShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D
     }
     const D2D1_ELLIPSE ellipse = D2D1::Ellipse(center, rx, ry);
     if (s.filled) {
-        dc.brush->SetColor(WithAlpha(s.color, s.fillAlpha));
+        dc.brush->SetColor(opaqueMask ? kAuraMaskColor : WithAlpha(s.color, s.fillAlpha));
         dc.target->FillEllipse(ellipse, dc.brush);
-        dc.brush->SetColor(s.color);
+        dc.brush->SetColor(opaqueMask ? kAuraMaskColor : s.color);
     }
     dc.target->DrawEllipse(ellipse, dc.brush, s.width, outlineStyle);
 }
@@ -709,12 +731,13 @@ void DrawEllipseShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D
 // Renders one complete stroke (any tool) using ONLY the stroke's own stored
 // style, so replayed strokes never pick up later AppConfig changes. `pts`
 // overrides s.points (live previews pass the resolved two-point shape).
-void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts)
+// `opaqueMask` renders the stroke's exact silhouette in solid white for aura blur.
+void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts, bool opaqueMask = false)
 {
     if (pts.empty()) {
         return;
     }
-    dc.brush->SetColor(s.color);
+    dc.brush->SetColor(opaqueMask ? kAuraMaskColor : s.color);
     ID2D1StrokeStyle* lineStyle = dc.LineStyle(s.dashed);
 
     switch (s.tool) {
@@ -733,19 +756,95 @@ void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts)
         DrawArrow(dc, s.width, pts.front(), pts.back(), s.doubleArrow, lineStyle);
         break;
     case ToolType::Rectangle:
-        DrawRectangleShape(dc, s, pts.front(), pts.back(), lineStyle);
+        DrawRectangleShape(dc, s, pts.front(), pts.back(), lineStyle, opaqueMask);
         break;
     case ToolType::Ellipse:
-        DrawEllipseShape(dc, s, pts.front(), pts.back(), lineStyle);
+        DrawEllipseShape(dc, s, pts.front(), pts.back(), lineStyle, opaqueMask);
         break;
     default:
         break;
     }
 }
 
-void DrawStroke(const DrawContext& dc, const Stroke& s)
+void DrawStroke(const DrawContext& dc, const Stroke& s, bool opaqueMask = false)
 {
-    DrawStroke(dc, s, s.points);
+    DrawStroke(dc, s, s.points, opaqueMask);
+}
+
+struct AuraStyle {
+    float dilateDip;
+    float outerSigmaDip;
+    float innerSigmaDip;
+    D2D1_COLOR_F outerColor;
+    D2D1_COLOR_F innerColor;
+};
+
+// Renders a two-layer luminous per-stroke aura from an opaque silhouette mask
+// (dilated first so even hairline pen strokes get a crisp, vivid halo), then
+// punches out the original stroke interior via DESTINATION_OUT so ink colors
+// stay pure and translucent highlighters never double-blend.
+bool RenderAuraFromMask(ID2D1BitmapRenderTarget* auraTarget, ID2D1Bitmap* maskBitmap, float dpiScale,
+                        const AuraStyle& style, const D2D1_RECT_F* clipRect)
+{
+    ComPtr<ID2D1DeviceContext> ctx;
+    if (FAILED(auraTarget->QueryInterface(IID_PPV_ARGS(&ctx))) || !ctx) {
+        return false;
+    }
+
+    ComPtr<ID2D1Effect> dilate;
+    ComPtr<ID2D1Effect> outerShadow;
+    ComPtr<ID2D1Effect> innerShadow;
+    HRESULT hr = ctx->CreateEffect(CLSID_D2D1Morphology, &dilate);
+    if (SUCCEEDED(hr)) {
+        hr = ctx->CreateEffect(CLSID_D2D1Shadow, &outerShadow);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = ctx->CreateEffect(CLSID_D2D1Shadow, &innerShadow);
+    }
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateEffect (selection aura)", hr);
+        return false;
+    }
+
+    const int dilateRadius = std::clamp(static_cast<int>(std::lround(style.dilateDip * dpiScale)), 1, 24);
+    const UINT32 kernel = static_cast<UINT32>(dilateRadius * 2 + 1);
+    dilate->SetInput(0, maskBitmap);
+    dilate->SetValue(D2D1_MORPHOLOGY_PROP_MODE, D2D1_MORPHOLOGY_MODE_DILATE);
+    dilate->SetValue(D2D1_MORPHOLOGY_PROP_WIDTH, kernel);
+    dilate->SetValue(D2D1_MORPHOLOGY_PROP_HEIGHT, kernel);
+
+    const auto configure = [&dilate, dpiScale](ID2D1Effect* fx, float sigmaDip, const D2D1_COLOR_F& color) {
+        fx->SetInputEffect(0, dilate.Get());
+        fx->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, sigmaDip * dpiScale);
+        fx->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::Vector4F(color.r, color.g, color.b, color.a));
+        fx->SetValue(D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_SHADOW_OPTIMIZATION_BALANCED);
+    };
+    configure(outerShadow.Get(), style.outerSigmaDip, style.outerColor);
+    configure(innerShadow.Get(), style.innerSigmaDip, style.innerColor);
+
+    ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+    ctx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    ctx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+
+    ctx->BeginDraw();
+    if (clipRect != nullptr) {
+        ctx->PushAxisAlignedClip(*clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    ctx->Clear(kTransparent);
+    ctx->DrawImage(outerShadow.Get());
+    ctx->DrawImage(innerShadow.Get());
+    ctx->DrawImage(maskBitmap, nullptr, nullptr, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                   D2D1_COMPOSITE_MODE_DESTINATION_OUT);
+    if (clipRect != nullptr) {
+        ctx->PopAxisAlignedClip();
+    }
+    hr = ctx->EndDraw();
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: EndDraw (selection aura)", hr);
+        return false;
+    }
+    return true;
 }
 
 // Pixel-snapped crosshair layout around the pixel nearest to `pos`. All edges
@@ -1403,6 +1502,8 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     lassoPoints_.clear();
     lassoRun_.clear();
     ReleaseDragGroupCache();
+    ReleaseSelectionAuraCache();
+    ReleasePreSelectAuraCache();
     clipboardStrokes_.clear();
     pasteSerial_ = 0;
 
@@ -1432,6 +1533,8 @@ void StrokeEngine::PauseSession()
     groupOverlayShown_ = false;
     lassoOverlayValid_ = false;
     ReleaseDragGroupCache();
+    ReleaseSelectionAuraCache();
+    ReleasePreSelectAuraCache();
     canvasWidth_ = 0;
     canvasHeight_ = 0;
 
@@ -1480,6 +1583,8 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     lassoPoints_.clear();
     lassoRun_.clear();
     ReleaseDragGroupCache();
+    ReleaseSelectionAuraCache();
+    ReleasePreSelectAuraCache();
 
     pendingCommits_.clear();
     pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1533,7 +1638,15 @@ void StrokeEngine::ClearDeviceResources()
     dashFactory_.Reset();
     selectionDashStyle_.Reset();
     selectionDashFactory_.Reset();
-    ReleaseDragGroupCache(); // rebuilt on the next flush, on whatever device is current then
+    selectionBoxDashStyle_.Reset();
+    selectionBoxHaloDashStyle_.Reset();
+    selectionBoxDashFactory_.Reset();
+    ReleaseDragGroupCache();      // rebuilt on the next flush, on whatever device is current then
+    ReleaseSelectionAuraCache();
+    ReleasePreSelectAuraCache();
+    if (ShowsLassoLoop()) {
+        lassoPreSelectDirty_ = true;
+    }
     // A recreated ink target starts blank: rebuild it from the vector history.
     if (!completedStrokes_.empty() || flushedSegments_ > 0) {
         needsReplay_ = true;
@@ -2041,9 +2154,17 @@ DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRe
                 DrawPendingInk(factory, inkTarget);
             }
         }
+        if (!selectedIndices_.empty() && !selectionAuraCacheTried_) {
+            ComPtr<ID2D1Factory> factoryHolder;
+            EnsureSelectionAuraCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
+        }
         if (ShowsDraggedGroup() && !dragGroupCacheTried_) {
             ComPtr<ID2D1Factory> factoryHolder;
             EnsureDragGroupCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
+        }
+        if (ShowsLassoLoop() && lassoPreSelectDirty_) {
+            ComPtr<ID2D1Factory> factoryHolder;
+            UpdateLivePreSelection(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
         }
     }
 
@@ -2282,7 +2403,16 @@ bool StrokeEngine::NudgeSelection(float dx, float dy)
     action.dx = dx;
     action.dy = dy;
     PushHistory(std::move(action));
+    // Same selected strokes shifted by whole pixels: keep the cached aura.
+    const ComPtr<ID2D1Bitmap> keptAura = selectionAuraBitmap_;
+    const D2D1_RECT_F keptRect = OffsetRect(selectionAuraRect_, dx, dy);
+    const bool keptTried = selectionAuraCacheTried_;
     SetSelection(selectedIndices_); // re-derives the moved selection box
+    if (keptAura) {
+        selectionAuraBitmap_ = keptAura;
+        selectionAuraRect_ = keptRect;
+        selectionAuraCacheTried_ = keptTried;
+    }
     return true;
 }
 
@@ -2393,6 +2523,7 @@ void StrokeEngine::BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool alt
         lassoPoints_.assign(1, pt);
         lassoRun_.clear();
         lassoBounds_ = D2D1::RectF(pt.x, pt.y, pt.x, pt.y);
+        lassoPreSelectDirty_ = false;
     }
     RefreshSelectionOverlay();
 }
@@ -2404,7 +2535,11 @@ void StrokeEngine::UpdateSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
     dragTravel_ = std::max(dragTravel_, Distance(dragStart_, pt));
     if (selectionDrag_ == SelectionDrag::Lasso) {
         D2D1_RECT_F changed{};
-        RefreshSelectionOverlay(ExtendLasso(pt, changed) ? &changed : nullptr);
+        const bool moved = ExtendLasso(pt, changed);
+        if (moved && ShowsLassoLoop()) {
+            lassoPreSelectDirty_ = true;
+        }
+        RefreshSelectionOverlay(moved ? &changed : nullptr);
         return;
     }
     if (selectionDrag_ == SelectionDrag::Move && DragEngaged()) {
@@ -2486,7 +2621,16 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
             action.dx = offset.x;
             action.dy = offset.y;
             PushHistory(std::move(action));
+            // Same selected strokes shifted by whole pixels: keep the cached aura.
+            const ComPtr<ID2D1Bitmap> keptAura = selectionAuraBitmap_;
+            const D2D1_RECT_F keptRect = OffsetRect(selectionAuraRect_, offset.x, offset.y);
+            const bool keptTried = selectionAuraCacheTried_;
             SetSelection(selectedIndices_);
+            if (keptAura) {
+                selectionAuraBitmap_ = keptAura;
+                selectionAuraRect_ = keptRect;
+                selectionAuraCacheTried_ = keptTried;
+            }
         } else {
             SetSelectionHidden(false);
         }
@@ -2502,9 +2646,13 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
     default:
         break;
     }
+    if (preSelectAuraValid_) {
+        AddDirty(preSelectAuraRect_);
+    }
     lassoPoints_.clear();
     lassoRun_.clear();
     ReleaseDragGroupCache();
+    ReleasePreSelectAuraCache();
     RefreshSelectionOverlay();
     SyncHistoryFlags();
 }
@@ -2514,10 +2662,14 @@ void StrokeEngine::CancelSelectionDrag()
     if (selectionDrag_ == SelectionDrag::None) {
         return;
     }
+    if (preSelectAuraValid_) {
+        AddDirty(preSelectAuraRect_);
+    }
     selectionDrag_ = SelectionDrag::None;
     lassoPoints_.clear();
     lassoRun_.clear();
     ReleaseDragGroupCache();
+    ReleasePreSelectAuraCache();
     SetSelectionHidden(false);
     RefreshSelectionOverlay();
 }
@@ -2615,6 +2767,7 @@ void StrokeEngine::SetSelection(std::vector<size_t> indices)
         const D2D1_RECT_F b = CachedBounds(completedStrokes_[selectedIndices_[k]], dpiScale_);
         selectionBounds_ = (k == 0) ? b : UnionRect(selectionBounds_, b);
     }
+    ReleaseSelectionAuraCache();
     RefreshSelectionOverlay();
     SyncHistoryFlags();
 }
@@ -2646,7 +2799,7 @@ bool StrokeEngine::ShowsLassoLoop() const noexcept
     return selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2;
 }
 
-// Bounds of the selection box (with the dragged group inside it) as
+// Bounds of the selection box (with the dragged group and per-stroke aura) as
 // DrawSelectionOverlay() paints it right now.
 bool StrokeEngine::ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const
 {
@@ -2654,8 +2807,11 @@ bool StrokeEngine::ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const
         return false;
     }
     const D2D1_POINT_2F offset = DragOffset();
-    const float reach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
-    bounds = Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), reach);
+    const float boxReach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
+    const D2D1_RECT_F boxBounds = Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), boxReach);
+    const D2D1_RECT_F auraBounds =
+        Inflate(OffsetRect(selectionBounds_, offset.x, offset.y), kSelectionAuraPadDip * dpiScale_ + kDirtyExtraPad);
+    bounds = UnionRect(boxBounds, auraBounds);
     return true;
 }
 
@@ -2666,7 +2822,7 @@ float StrokeEngine::LassoOverlayPad() const noexcept
 
 bool StrokeEngine::HasSelectionOverlay() const noexcept
 {
-    return boxOverlayValid_ || lassoOverlayValid_;
+    return boxOverlayValid_ || lassoOverlayValid_ || preSelectAuraValid_;
 }
 
 // Dirties what the selection overlay changed. Comparing overall bounds is not
@@ -2766,6 +2922,256 @@ void StrokeEngine::ReleaseDragGroupCache() noexcept
     dragGroupCacheTried_ = false;
 }
 
+// Renders the per-stroke glow around the current selection once into a tight
+// whole-pixel bitmap. Kept across move drags and nudges by translating its rect.
+void StrokeEngine::EnsureSelectionAuraCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory)
+{
+    selectionAuraCacheTried_ = true;
+    const float pad = kSelectionAuraPadDip * dpiScale_;
+    const D2D1_RECT_F rect =
+        D2D1::RectF(std::floor(selectionBounds_.left - pad), std::floor(selectionBounds_.top - pad),
+                    std::ceil(selectionBounds_.right + pad), std::ceil(selectionBounds_.bottom + pad));
+    const float width = rect.right - rect.left;
+    const float height = rect.bottom - rect.top;
+    const float maxSide = static_cast<float>(inkTarget->GetMaximumBitmapSize());
+    const float canvasArea = static_cast<float>(canvasWidth_) * static_cast<float>(canvasHeight_);
+    const float maxArea = kDragCacheMaxCanvasAreas * canvasArea;
+    if (!(width >= 1.0f && height >= 1.0f) || width > maxSide || height > maxSide || width * height > maxArea) {
+        return;
+    }
+
+    const D2D1_SIZE_U pixels = D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height));
+    const D2D1_PIXEL_FORMAT format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    ComPtr<ID2D1BitmapRenderTarget> maskTarget;
+    ComPtr<ID2D1BitmapRenderTarget> auraTarget;
+    HRESULT hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
+                                                         D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &maskTarget);
+    if (SUCCEEDED(hr)) {
+        hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
+                                                     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &auraTarget);
+    }
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateCompatibleRenderTarget (selection aura)", hr);
+        return;
+    }
+
+    const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                    [this](size_t i) { return completedStrokes_[i].dashed; });
+    const bool maskOk = RunInkSession(maskTarget.Get(), [&](ID2D1DeviceContext*, ID2D1SolidColorBrush* brush) {
+        maskTarget->Clear(kTransparent);
+        maskTarget->SetTransform(D2D1::Matrix3x2F::Translation(-rect.left, -rect.top));
+        DrawContext dc;
+        dc.factory = factory;
+        dc.target = maskTarget.Get();
+        dc.brush = brush;
+        dc.style = EnsureStrokeStyle(factory);
+        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+        dc.dpiScale = dpiScale_;
+        for (const size_t i : selectedIndices_) {
+            DrawStroke(dc, completedStrokes_[i], /*opaqueMask=*/true);
+        }
+    });
+    ComPtr<ID2D1Bitmap> maskBitmap;
+    if (!maskOk || FAILED(maskTarget->GetBitmap(&maskBitmap)) || !maskBitmap) {
+        return;
+    }
+
+    const AuraStyle style{
+        kSelectionAuraDilateDip,
+        kSelectionAuraOuterSigmaDip,
+        kSelectionAuraInnerSigmaDip,
+        WithAlpha(kSelectionAccent, kSelectionAuraOuterAlpha),
+        WithAlpha(kSelectionGlow, kSelectionAuraInnerAlpha),
+    };
+    if (!RenderAuraFromMask(auraTarget.Get(), maskBitmap.Get(), dpiScale_, style, nullptr) ||
+        FAILED(auraTarget->GetBitmap(&selectionAuraBitmap_))) {
+        selectionAuraBitmap_.Reset();
+        return;
+    }
+    selectionAuraRect_ = rect;
+}
+
+void StrokeEngine::ReleaseSelectionAuraCache() noexcept
+{
+    selectionAuraBitmap_.Reset();
+    selectionAuraCacheTried_ = false;
+}
+
+// Updates the live pre-select aura for strokes currently touched by the active
+// lasso loop. Runs at most once per presented frame (inside FlushToInkTarget),
+// and updates the mask / blur incrementally over only the strokes whose
+// membership changed so sweeping over heavy drawings stays responsive.
+void StrokeEngine::UpdateLivePreSelection(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory)
+{
+    lassoPreSelectDirty_ = false;
+    if (!ShowsLassoLoop() || completedStrokes_.empty() || canvasWidth_ == 0 || canvasHeight_ == 0) {
+        if (preSelectAuraValid_) {
+            AddDirty(preSelectAuraRect_);
+        }
+        ReleasePreSelectAuraCache();
+        return;
+    }
+
+    std::vector<size_t> next;
+    std::vector<D2D1_POINT_2F> scratch;
+    const LassoPolygon lasso(lassoPoints_, PointsBounds(lassoPoints_, 0, lassoPoints_.size() - 1, 0.0f));
+    for (size_t i = 0; i < completedStrokes_.size(); ++i) {
+        // Under Shift+Lasso, already-selected strokes keep their full selection aura.
+        if (lassoAdditive_ && IsSelected(i)) {
+            continue;
+        }
+        if (StrokeTouchesPolygon(completedStrokes_[i], dpiScale_, lasso, scratch)) {
+            next.push_back(i);
+        }
+    }
+    if (next == preSelectedIndices_) {
+        return;
+    }
+    if (next.empty()) {
+        if (preSelectAuraValid_) {
+            AddDirty(preSelectAuraRect_);
+        }
+        ReleasePreSelectAuraCache();
+        return;
+    }
+
+    const float pad = kSelectionAuraPadDip * dpiScale_;
+    const float w = static_cast<float>(canvasWidth_);
+    const float h = static_cast<float>(canvasHeight_);
+    const auto clampToCanvas = [w, h](const D2D1_RECT_F& r) {
+        return D2D1::RectF(std::clamp(std::floor(r.left), 0.0f, w), std::clamp(std::floor(r.top), 0.0f, h),
+                           std::clamp(std::ceil(r.right), 0.0f, w), std::clamp(std::ceil(r.bottom), 0.0f, h));
+    };
+
+    // Diff sorted previous vs. next membership.
+    std::vector<size_t> added;
+    std::vector<size_t> removed;
+    size_t a = 0;
+    size_t b = 0;
+    while (a < preSelectedIndices_.size() || b < next.size()) {
+        if (a < preSelectedIndices_.size() && (b == next.size() || preSelectedIndices_[a] < next[b])) {
+            removed.push_back(preSelectedIndices_[a++]);
+        } else if (b < next.size() && (a == preSelectedIndices_.size() || next[b] < preSelectedIndices_[a])) {
+            added.push_back(next[b++]);
+        } else {
+            ++a;
+            ++b;
+        }
+    }
+
+    // Lazily allocate the canvas-sized mask & aura targets once strokes are touched.
+    if (!preSelectMaskTarget_ || !preSelectAuraTarget_) {
+        const float maxSide = static_cast<float>(inkTarget->GetMaximumBitmapSize());
+        if (w > maxSide || h > maxSide) {
+            return;
+        }
+        const D2D1_SIZE_U pixels = D2D1::SizeU(canvasWidth_, canvasHeight_);
+        const D2D1_PIXEL_FORMAT format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        HRESULT hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
+                                                             D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                                                             &preSelectMaskTarget_);
+        if (SUCCEEDED(hr)) {
+            hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
+                                                         D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                                                         &preSelectAuraTarget_);
+        }
+        if (FAILED(hr)) {
+            DebugLogHr(L"StrokeEngine: CreateCompatibleRenderTarget (pre-select aura)", hr);
+            ReleasePreSelectAuraCache();
+            return;
+        }
+        RunInkSession(preSelectMaskTarget_.Get(),
+                      [this](ID2D1DeviceContext*, ID2D1SolidColorBrush*) { preSelectMaskTarget_->Clear(kTransparent); });
+        RunInkSession(preSelectAuraTarget_.Get(),
+                      [this](ID2D1DeviceContext*, ID2D1SolidColorBrush*) { preSelectAuraTarget_->Clear(kTransparent); });
+        // Starting from blank targets: treat every stroke in `next` as newly added.
+        added = next;
+        removed.clear();
+    }
+
+    bool hasDelta = false;
+    D2D1_RECT_F deltaBounds{};
+    const auto expandDelta = [&](size_t idx) {
+        const D2D1_RECT_F rb = CachedBounds(completedStrokes_[idx], dpiScale_);
+        deltaBounds = hasDelta ? UnionRect(deltaBounds, rb) : rb;
+        hasDelta = true;
+    };
+    for (const size_t i : added) {
+        expandDelta(i);
+    }
+    for (const size_t i : removed) {
+        expandDelta(i);
+    }
+
+    const bool dashed = std::any_of(next.begin(), next.end(),
+                                    [this](size_t i) { return completedStrokes_[i].dashed; });
+    const bool maskOk = RunInkSession(preSelectMaskTarget_.Get(), [&](ID2D1DeviceContext*, ID2D1SolidColorBrush* brush) {
+        DrawContext dc;
+        dc.factory = factory;
+        dc.target = preSelectMaskTarget_.Get();
+        dc.brush = brush;
+        dc.style = EnsureStrokeStyle(factory);
+        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+        dc.dpiScale = dpiScale_;
+        for (const size_t r : removed) {
+            const D2D1_RECT_F clearClip = clampToCanvas(CachedBounds(completedStrokes_[r], dpiScale_));
+            if (clearClip.right > clearClip.left && clearClip.bottom > clearClip.top) {
+                preSelectMaskTarget_->PushAxisAlignedClip(clearClip, D2D1_ANTIALIAS_MODE_ALIASED);
+                preSelectMaskTarget_->Clear(kTransparent);
+                for (const size_t i : next) {
+                    if (RectsIntersect(CachedBounds(completedStrokes_[i], dpiScale_), clearClip)) {
+                        DrawStroke(dc, completedStrokes_[i], /*opaqueMask=*/true);
+                    }
+                }
+                preSelectMaskTarget_->PopAxisAlignedClip();
+            }
+        }
+        for (const size_t i : added) {
+            DrawStroke(dc, completedStrokes_[i], /*opaqueMask=*/true);
+        }
+    });
+    ComPtr<ID2D1Bitmap> maskBitmap;
+    if (!maskOk || FAILED(preSelectMaskTarget_->GetBitmap(&maskBitmap)) || !maskBitmap) {
+        return;
+    }
+
+    const D2D1_RECT_F auraClip = clampToCanvas(Inflate(deltaBounds, pad));
+    if (auraClip.right > auraClip.left && auraClip.bottom > auraClip.top) {
+        const AuraStyle style{
+            kPreSelectAuraDilateDip,
+            kPreSelectAuraOuterSigmaDip,
+            kPreSelectAuraInnerSigmaDip,
+            WithAlpha(kSelectionGlow, kPreSelectAuraOuterAlpha),
+            WithAlpha(kPreSelectGlow, kPreSelectAuraInnerAlpha),
+        };
+        if (!RenderAuraFromMask(preSelectAuraTarget_.Get(), maskBitmap.Get(), dpiScale_, style, &auraClip) ||
+            FAILED(preSelectAuraTarget_->GetBitmap(&preSelectAuraBitmap_))) {
+            ReleasePreSelectAuraCache();
+            return;
+        }
+        AddDirty(Inflate(auraClip, kDirtyExtraPad));
+    }
+
+    preSelectedIndices_ = std::move(next);
+    D2D1_RECT_F unionBounds = CachedBounds(completedStrokes_[preSelectedIndices_.front()], dpiScale_);
+    for (size_t k = 1; k < preSelectedIndices_.size(); ++k) {
+        unionBounds = UnionRect(unionBounds, CachedBounds(completedStrokes_[preSelectedIndices_[k]], dpiScale_));
+    }
+    preSelectAuraRect_ = clampToCanvas(Inflate(unionBounds, pad + kDirtyExtraPad));
+    preSelectAuraValid_ = preSelectAuraBitmap_ != nullptr;
+}
+
+void StrokeEngine::ReleasePreSelectAuraCache() noexcept
+{
+    preSelectedIndices_.clear();
+    lassoPreSelectDirty_ = false;
+    preSelectMaskTarget_.Reset();
+    preSelectAuraTarget_.Reset();
+    preSelectAuraBitmap_.Reset();
+    preSelectAuraRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    preSelectAuraValid_ = false;
+}
+
 void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context,
                                         ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* roundStyle) const
 {
@@ -2797,7 +3203,23 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
         context->SetTransform(previous);
     }
 
-    // Selection box: Liquid Glass tint, haloed accent border, corner accents.
+    // Per-stroke aura around selected strokes (same compositing order during
+    // drag and after drop: strokes first, knocked-out aura on top).
+    if (!selectedIndices_.empty() && selectionAuraBitmap_) {
+        const D2D1_RECT_F dest = OffsetRect(selectionAuraRect_, offset.x, offset.y);
+        context->DrawBitmap(selectionAuraBitmap_.Get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            nullptr, nullptr);
+    }
+
+    // Live pre-select aura for strokes currently touched by the active lasso loop.
+    if (preSelectAuraValid_ && preSelectAuraBitmap_) {
+        const D2D1_RECT_F full =
+            D2D1::RectF(0.0f, 0.0f, static_cast<float>(canvasWidth_), static_cast<float>(canvasHeight_));
+        context->DrawBitmap(preSelectAuraBitmap_.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            nullptr, nullptr);
+    }
+
+    // Dashed selection box: subtle tint, phase-locked dashed halo + accent, corner brackets.
     if (!selectedIndices_.empty()) {
         const D2D1_RECT_F box = OffsetRect(SelectionBox(), offset.x, offset.y);
         const float halfMinSide = std::max(0.0f, std::min(box.right - box.left, box.bottom - box.top) * 0.5f);
@@ -2806,9 +3228,9 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
         brush->SetColor(WithAlpha(kSelectionAccent, kSelectionTintAlpha));
         context->FillRoundedRectangle(rr, brush);
         brush->SetColor(kSelectionHalo);
-        context->DrawRoundedRectangle(rr, brush, kSelectionHaloDip * s);
+        context->DrawRoundedRectangle(rr, brush, kSelectionHaloDip * s, EnsureSelectionBoxHaloDashStyle(factory));
         brush->SetColor(kSelectionAccent);
-        context->DrawRoundedRectangle(rr, brush, kSelectionBorderDip * s);
+        context->DrawRoundedRectangle(rr, brush, kSelectionBorderDip * s, EnsureSelectionBoxDashStyle(factory));
 
         ComPtr<ID2D1PathGeometry> corners;
         ComPtr<ID2D1GeometrySink> sink;
@@ -3523,6 +3945,48 @@ ID2D1StrokeStyle* StrokeEngine::EnsureSelectionDashStyle(ID2D1Factory* factory) 
     }
     selectionDashFactory_ = factory;
     return selectionDashStyle_.Get();
+}
+
+// Round-capped dashes for the selection box border (in border widths).
+ID2D1StrokeStyle* StrokeEngine::EnsureSelectionBoxDashStyle(ID2D1Factory* factory) const
+{
+    if (factory == nullptr) {
+        return nullptr;
+    }
+    if (selectionBoxDashStyle_ && selectionBoxDashFactory_.Get() == factory) {
+        return selectionBoxDashStyle_.Get();
+    }
+    selectionBoxDashStyle_.Reset();
+    selectionBoxHaloDashStyle_.Reset();
+    selectionBoxDashFactory_.Reset();
+
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
+        D2D1_DASH_STYLE_CUSTOM, 0.0f);
+    HRESULT hr = factory->CreateStrokeStyle(props, kSelectionBoxDashPattern.data(),
+                                            static_cast<UINT32>(kSelectionBoxDashPattern.size()),
+                                            &selectionBoxDashStyle_);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateStrokeStyle (selection box dash)", hr);
+        selectionBoxDashStyle_.Reset();
+        return nullptr;
+    }
+    hr = factory->CreateStrokeStyle(props, kSelectionBoxHaloDashPattern.data(),
+                                    static_cast<UINT32>(kSelectionBoxHaloDashPattern.size()),
+                                    &selectionBoxHaloDashStyle_);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateStrokeStyle (selection box halo dash)", hr);
+        selectionBoxHaloDashStyle_.Reset();
+    }
+    selectionBoxDashFactory_ = factory;
+    return selectionBoxDashStyle_.Get();
+}
+
+// Phase-locked contrast halo for the dashed selection box border.
+ID2D1StrokeStyle* StrokeEngine::EnsureSelectionBoxHaloDashStyle(ID2D1Factory* factory) const
+{
+    EnsureSelectionBoxDashStyle(factory);
+    return selectionBoxHaloDashStyle_.Get();
 }
 
 } // namespace wind

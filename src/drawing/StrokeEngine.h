@@ -212,6 +212,10 @@ private:
     void RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange = nullptr);
     void EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
     void ReleaseDragGroupCache() noexcept;
+    void EnsureSelectionAuraCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
+    void ReleaseSelectionAuraCache() noexcept;
+    void UpdateLivePreSelection(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
+    void ReleasePreSelectAuraCache() noexcept;
     void DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush,
                               ID2D1StrokeStyle* roundStyle) const;
     std::vector<Stroke> CopySelectedStrokes() const;
@@ -239,6 +243,8 @@ private:
     ID2D1StrokeStyle* EnsureStrokeStyle(ID2D1Factory* factory) const;
     ID2D1StrokeStyle* EnsureDashedStrokeStyle(ID2D1Factory* factory) const;
     ID2D1StrokeStyle* EnsureSelectionDashStyle(ID2D1Factory* factory) const;
+    ID2D1StrokeStyle* EnsureSelectionBoxDashStyle(ID2D1Factory* factory) const;
+    ID2D1StrokeStyle* EnsureSelectionBoxHaloDashStyle(ID2D1Factory* factory) const;
 
     ToolState state_{};
     AppConfig config_ = AppConfig::Default();
@@ -316,6 +322,20 @@ private:
     ComPtr<ID2D1Bitmap> dragGroupBitmap_;
     D2D1_RECT_F dragGroupRect_{};       // whole-pixel canvas area the bitmap covers at zero offset
     bool dragGroupCacheTried_ = false;  // once per drag; without a bitmap the strokes are drawn directly
+    // Per-stroke glow around the selected strokes, cached once per selection
+    // with the stroke interiors knocked out so ink colors stay pure.
+    ComPtr<ID2D1Bitmap> selectionAuraBitmap_;
+    D2D1_RECT_F selectionAuraRect_{};   // whole-pixel canvas area at zero offset
+    bool selectionAuraCacheTried_ = false;
+    // Live pre-select aura while sweeping a lasso loop: updated incrementally
+    // at frame boundaries so hovering strokes glow without stalling input.
+    std::vector<size_t> preSelectedIndices_;
+    bool lassoPreSelectDirty_ = false;
+    ComPtr<ID2D1BitmapRenderTarget> preSelectMaskTarget_;
+    ComPtr<ID2D1BitmapRenderTarget> preSelectAuraTarget_;
+    ComPtr<ID2D1Bitmap> preSelectAuraBitmap_;
+    D2D1_RECT_F preSelectAuraRect_{};   // bounds of currently glowing pre-selected strokes
+    bool preSelectAuraValid_ = false;
     std::vector<Stroke> clipboardStrokes_;
     int pasteSerial_ = 0; // consecutive pastes without a target point
 
@@ -332,6 +352,9 @@ private:
     mutable ComPtr<ID2D1StrokeStyle> dashedStrokeStyle_;
     mutable ComPtr<ID2D1Factory> selectionDashFactory_;
     mutable ComPtr<ID2D1StrokeStyle> selectionDashStyle_;
+    mutable ComPtr<ID2D1Factory> selectionBoxDashFactory_;
+    mutable ComPtr<ID2D1StrokeStyle> selectionBoxDashStyle_;
+    mutable ComPtr<ID2D1StrokeStyle> selectionBoxHaloDashStyle_;
 };
 
 } // namespace wind

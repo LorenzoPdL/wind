@@ -6,9 +6,11 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -976,6 +978,134 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         CHECK(engine.HasPendingUpdate());
         CHECK(flush().needsRender);
         CHECK(engine.GetStrokeCount() == 10);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: per-stroke aura, live pre-select aura, and dashed box");
+    {
+        constexpr UINT kW = 400;
+        constexpr UINT kH = 300;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f); // pure red so blue channel isolates aura/box
+        cfg.penSizesDip[1] = 4.0f;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(frameCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        std::vector<uint8_t> pixels(static_cast<size_t>(kW) * kH * 4);
+        const auto renderAndRead = [&]() -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            wind::ComPtr<ID2D1Bitmap> frameBmp;
+            frameRt->GetBitmap(&frameBmp);
+            if (!frameBmp || FAILED(staging->CopyFromBitmap(nullptr, frameBmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(pixels.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto blueAt = [&](UINT x, UINT y) -> int {
+            return pixels[(static_cast<size_t>(y) * kW + x) * 4 + 0];
+        };
+
+        // Two separated horizontal red strokes (A at y=100, B at y=220).
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(80.0f, 100.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 100.0f), false);
+        engine.BeginStroke(D2D1::Point2F(80.0f, 220.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 220.0f), false);
+        engine.SetTool(wind::ToolType::Lasso);
+
+        // Live pre-select aura while sweeping around A (before releasing LMB).
+        engine.BeginStroke(D2D1::Point2F(60.0f, 65.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(320.0f, 65.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(320.0f, 135.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(60.0f, 135.0f), false);
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 105) > 50); // live pre-select aura hugs A
+        CHECK(blueAt(190, 225) == 0); // B is untouched
+        // Cancelling the lasso erases the live pre-select aura cleanly.
+        engine.CancelActiveStroke();
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 105) == 0);
+
+        // Selected per-stroke aura + dashed selection box around A and B.
+        CHECK(engine.SelectAll());
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 105) > 90); // bright aura beside A
+        CHECK(blueAt(190, 225) > 90); // bright aura beside B
+        CHECK(blueAt(190, 160) < 30); // empty interior between A and B has only faint box tint
+        CHECK(blueAt(190, 100) < 30); // stroke interior is knocked out (pure red + faint box tint)
+
+        // Left border of the selection box (between A and B, away from both
+        // stroke auras and corner brackets) must alternate bright dashes and clear gaps.
+        UINT borderX = 0;
+        int bestBlue = 0;
+        for (UINT x = 66; x <= 78; ++x) {
+            int colMax = 0;
+            for (UINT y = 125; y <= 195; ++y) {
+                colMax = std::max(colMax, blueAt(x, y));
+            }
+            if (colMax > bestBlue) {
+                bestBlue = colMax;
+                borderX = x;
+            }
+        }
+        CHECK(bestBlue > 120);
+        int dashPx = 0;
+        int gapPx = 0;
+        for (UINT y = 125; y <= 195; ++y) {
+            const int b = blueAt(borderX, y);
+            if (b > 120) {
+                ++dashPx;
+            } else if (b < 20) {
+                ++gapPx;
+            }
+        }
+        CHECK(dashPx > 15);
+        CHECK(gapPx > 15);
         engine.ClearDeviceResources();
     }
 
