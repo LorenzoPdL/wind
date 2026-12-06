@@ -1355,6 +1355,168 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.ClearDeviceResources();
     }
 
+    Section("StrokeEngine Lasso: 1200-stroke GPU bitmap scale preview + exact vector commit");
+    {
+        constexpr UINT kW = 600;
+        constexpr UINT kH = 500;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.smoothingEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f);
+        cfg.penSizesDip[1] = 4.0f;
+        cfg.rectCornerRadiusDip = 0.0f;
+        cfg.shapeFilled = false;
+        cfg.shapeDashed = false;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> inkCtx;
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(inkRt->QueryInterface(IID_PPV_ARGS(&inkCtx))));
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(inkCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        const auto readTargetPixels = [&](ID2D1BitmapRenderTarget* rt, std::vector<uint8_t>& out) -> bool {
+            wind::ComPtr<ID2D1Bitmap> bmp;
+            rt->GetBitmap(&bmp);
+            if (!bmp || FAILED(staging->CopyFromBitmap(nullptr, bmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            out.resize(static_cast<size_t>(kW) * kH * 4);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(out.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto renderFramePixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            return readTargetPixels(frameRt.Get(), out);
+        };
+        const auto countVerticalStrokePx = [&](const std::vector<uint8_t>& px, UINT x, UINT yLo, UINT yHi) -> int {
+            int count = 0;
+            for (UINT y = yLo; y <= yHi; ++y) {
+                if (px[(static_cast<size_t>(y) * kW + x) * 4 + 3] > 128) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // Outer reference rectangle + 1,199 interior strokes cleanly inside it.
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 150.0f), false);
+        for (int i = 0; i < 1199; ++i) {
+            const float x0 = 120.0f + static_cast<float>(i % 60);
+            const float y0 = 115.0f + static_cast<float>((i / 60) % 25);
+            engine.SetTool((i % 3 == 0) ? wind::ToolType::Line
+                           : ((i % 3 == 1) ? wind::ToolType::Rectangle : wind::ToolType::Pen));
+            engine.BeginStroke(D2D1::Point2F(x0, y0), false);
+            engine.AddStrokePoint(D2D1::Point2F(x0 + 12.0f, y0 + 6.0f), false);
+            engine.EndStroke(D2D1::Point2F(x0 + 12.0f, y0 + 6.0f), false);
+            if ((i & 63) == 63) {
+                engine.FlushToInkTarget(factory, inkRt.Get());
+            }
+        }
+        REQUIRE(engine.GetStrokeCount() == 1200);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        std::vector<uint8_t> beforeInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), beforeInk));
+        const int beforeThick = countVerticalStrokePx(beforeInk, 150, 92, 108);
+        CHECK(beforeThick >= 3 && beforeThick <= 5);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        CHECK(engine.GetSelectedCount() == 1200);
+        const D2D1_RECT_F box0 = engine.GetSelectionBox();
+        const D2D1_POINT_2F br0 = D2D1::Point2F(box0.right, box0.bottom);
+
+        // Stretch via BottomRight (+150, +50 -> 2.5x X, 2.0x Y), hitting GPU bitmap preview.
+        engine.BeginStroke(br0, false);
+        engine.AddStrokePoint(D2D1::Point2F(br0.x + 150.0f, br0.y + 50.0f), false);
+        CHECK(engine.IsScalingSelection());
+        std::vector<uint8_t> liveScaledFrame;
+        REQUIRE(renderFramePixels(liveScaledFrame));
+        CHECK(countVerticalStrokePx(liveScaledFrame, 225, 190, 210) >= 3);
+        std::vector<uint8_t> hiddenInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), hiddenInk));
+        CHECK(countVerticalStrokePx(hiddenInk, 150, 92, 108) == 0);
+
+        // Shrink back inside the old rect -> zero stale ghosts outside the shrunk bounds.
+        engine.AddStrokePoint(D2D1::Point2F(br0.x - 40.0f, br0.y - 20.0f), false);
+        std::vector<uint8_t> liveShrunkFrame;
+        REQUIRE(renderFramePixels(liveShrunkFrame));
+        CHECK(countVerticalStrokePx(liveShrunkFrame, 240, 140, 210) == 0);
+
+        // Lock proportionally with Shift (+100 horiz on 100x50 -> +80 X, +40 Y) and commit.
+        engine.AddStrokePoint(D2D1::Point2F(br0.x + 100.0f, br0.y), true);
+        const D2D1_RECT_F shiftLive = engine.GetSelectionBox();
+        const float dW = (shiftLive.right - shiftLive.left) - (box0.right - box0.left);
+        const float dH = (shiftLive.bottom - shiftLive.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dW - 2.0f * dH) < 0.01f);
+
+        // Re-stretch to 2.5x X, 2.0x Y and release: vector commit keeps stroke width constant.
+        const D2D1_POINT_2F brFinal = D2D1::Point2F(br0.x + 150.0f, br0.y + 50.0f);
+        engine.EndStroke(brFinal, false);
+        CHECK(!engine.IsSelecting());
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        std::vector<uint8_t> afterCommitInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), afterCommitInk));
+        const int topThickAfter = countVerticalStrokePx(afterCommitInk, 225, 92, 108);
+        const int bottomThickAfter = countVerticalStrokePx(afterCommitInk, 225, 192, 208);
+        CHECK(std::abs(topThickAfter - beforeThick) <= 1);
+        CHECK(std::abs(bottomThickAfter - beforeThick) <= 1);
+
+        // Lossless Undo / Redo across all 1,200 strokes.
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        std::vector<uint8_t> undoInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), undoInk));
+        CHECK(undoInk == beforeInk);
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        std::vector<uint8_t> redoInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), redoInk));
+        CHECK(redoInk == afterCommitInk);
+        engine.ClearDeviceResources();
+    }
+
     Section("FreezeCanvas::Deactivate (cycle 2)");
     canvas.Deactivate();
     CHECK(CheckIdleState(canvas, hwnd));

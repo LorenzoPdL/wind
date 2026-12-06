@@ -1409,6 +1409,39 @@ bool BenchmarkLassoAndDrag(wind::GraphicsDevice& graphics, Rng& rng)
                     stats.worstMs, stats.frozen);
         CHECK(stats.frozen == 0);
     }
+
+    // Scale 1,200 mixed strokes across 150 frames (600 mouse samples: stretch + shrink).
+    engine.SetTool(wind::ToolType::Pen);
+    for (int s = kStrokes; s < 1200; ++s) {
+        AddBenchStroke(engine, rng, kW, kH, s % 2 == 0, s % 3 == 0);
+        if ((s & 31) == 31) {
+            engine.FlushToInkTarget(factory, ink.target.Get());
+        }
+    }
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    engine.SetTool(wind::ToolType::Lasso);
+    CHECK(engine.SelectAll());
+    CHECK(engine.GetSelectedCount() == 1200);
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    const D2D1_RECT_F benchBox = engine.GetSelectionBox();
+    std::vector<D2D1_POINT_2F> scaleDrag;
+    const D2D1_POINT_2F br = D2D1::Point2F(benchBox.right, benchBox.bottom);
+    scaleDrag.push_back(br);
+    for (int i = 1; i <= 600; ++i) {
+        const float t = static_cast<float>(i) / 600.0f;
+        scaleDrag.push_back(D2D1::Point2F(br.x - 120.0f * std::sin(t * 6.2832f), br.y - 180.0f * t));
+    }
+    const FrameStats scaleStats = DriveFrames(factory, engine, ink, frame, scaleDrag, 4, false, kClickRadius);
+    auto releaseStart = std::chrono::steady_clock::now();
+    engine.EndStroke(scaleDrag.back(), false);
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    const double commitMs = MillisSince(releaseStart);
+    std::printf("         scale drag of %zu strokes: %d frames, avg %.2f ms, worst %.2f ms, commit %.2f ms, "
+                "%d frozen\n",
+                engine.GetSelectedCount(), scaleStats.frames, scaleStats.Average(), scaleStats.worstMs, commitMs,
+                scaleStats.frozen);
+    CHECK(scaleStats.frozen == 0);
+    CHECK(engine.GetSelectedCount() == 1200);
     engine.ClearDeviceResources();
     return true;
 }

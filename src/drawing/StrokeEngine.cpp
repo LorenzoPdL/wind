@@ -118,6 +118,10 @@ constexpr float kSelectionHandleInnerDip = 8.0f;
 constexpr float kScaleMinExtentDip = 4.0f;
 constexpr float kScaleMinGeomSpan = 0.5f;
 constexpr float kScaleMaxFactor = 1e5f;
+// Heavy selections preview a GPU bitmap during corner scaling instead of
+// re-tessellating every stroke per frame; drop always commits crisp vectors.
+constexpr size_t kScaleLiveVectorMaxCost = 32;
+constexpr size_t kScaleLiveVectorMaxPoints = 1200;
 // A dragged group larger than this (strokes far off the canvas) is drawn
 // directly each frame instead of through a cached bitmap of that size.
 constexpr float kDragCacheMaxCanvasAreas = 2.0f;
@@ -1398,6 +1402,13 @@ D2D1_POINT_2F ScalePoint(D2D1_POINT_2F p, D2D1_POINT_2F anchor, float sx, float 
     return D2D1::Point2F(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy);
 }
 
+D2D1_RECT_F ScaleRect(const D2D1_RECT_F& r, D2D1_POINT_2F anchor, float sx, float sy) noexcept
+{
+    const D2D1_POINT_2F a = ScalePoint(D2D1::Point2F(r.left, r.top), anchor, sx, sy);
+    const D2D1_POINT_2F b = ScalePoint(D2D1::Point2F(r.right, r.bottom), anchor, sx, sy);
+    return D2D1::RectF(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y));
+}
+
 void ScaleStrokePoints(PointSpan src, D2D1_POINT_2F anchor, float sx, float sy, std::vector<D2D1_POINT_2F>& dst)
 {
     dst.resize(src.size());
@@ -1627,6 +1638,7 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     pendingCommits_.clear();
     needsReplay_ = false;
     hasReplayRegion_ = false;
+    inkTargetSynced_ = false;
 
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
@@ -1637,6 +1649,10 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     scaleSy_ = 1.0f;
     scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleEdgePadL_ = scaleEdgePadR_ = scaleEdgePadT_ = scaleEdgePadB_ = 0.0f;
+    scaleMaxStrokePad_ = 0.0f;
+    scaleBitmapSourceRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleUseBitmapPreview_ = false;
     selectionHidden_ = false;
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
@@ -1682,6 +1698,10 @@ void StrokeEngine::PauseSession()
     scaleSy_ = 1.0f;
     scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleEdgePadL_ = scaleEdgePadR_ = scaleEdgePadT_ = scaleEdgePadB_ = 0.0f;
+    scaleMaxStrokePad_ = 0.0f;
+    scaleBitmapSourceRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleUseBitmapPreview_ = false;
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
     scaleOverlayShown_ = false;
@@ -1698,6 +1718,7 @@ void StrokeEngine::PauseSession()
     pendingCommits_.clear();
     needsReplay_ = !completedStrokes_.empty();
     hasReplayRegion_ = false;
+    inkTargetSynced_ = false;
 
     pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     hasPendingDirty_ = false;
@@ -1740,6 +1761,10 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     scaleSy_ = 1.0f;
     scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleEdgePadL_ = scaleEdgePadR_ = scaleEdgePadT_ = scaleEdgePadB_ = 0.0f;
+    scaleMaxStrokePad_ = 0.0f;
+    scaleBitmapSourceRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleUseBitmapPreview_ = false;
     selectionHidden_ = false;
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
@@ -1791,11 +1816,14 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
 
     hasReplayRegion_ = false;
     needsReplay_ = !completedStrokes_.empty();
+    inkTargetSynced_ = false;
     if (needsReplay_ && inkTarget != nullptr) {
         // Populate inkTarget before FreezeCanvas::PresentFull() so frame 1
         // already shows the remembered drawing with zero extra presents.
         ReplayAll(factory, inkTarget);
     }
+    inkTargetSynced_ = (inkTarget != nullptr) && !needsReplay_ && !hasReplayRegion_ && pendingCommits_.empty() &&
+                       !HasUnflushedSegments() && !selectionHidden_ && !drawing_;
 }
 
 void StrokeEngine::ClearDeviceResources()
@@ -1812,6 +1840,7 @@ void StrokeEngine::ClearDeviceResources()
     ReleaseDragGroupCache();      // rebuilt on the next flush, on whatever device is current then
     ReleaseSelectionAuraCache();
     ReleasePreSelectAuraCache();
+    inkTargetSynced_ = false;
     if (ShowsLassoLoop()) {
         lassoPreSelectDirty_ = true;
     }
@@ -2159,6 +2188,8 @@ bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
             } else if (hasReplayRegion_) {
                 ReplayRegion(factory, inkTarget);
             }
+            inkTargetSynced_ = !needsReplay_ && !hasReplayRegion_ && pendingCommits_.empty() &&
+                               !HasUnflushedSegments() && !selectionHidden_ && !drawing_;
         }
         return true;
     }
@@ -2212,6 +2243,8 @@ bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
         } else if (hasReplayRegion_) {
             ReplayRegion(factory, inkTarget);
         }
+        inkTargetSynced_ = !needsReplay_ && !hasReplayRegion_ && pendingCommits_.empty() &&
+                           !HasUnflushedSegments() && !selectionHidden_ && !drawing_;
     }
     return true;
 }
@@ -2268,6 +2301,8 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
         } else if (hasReplayRegion_) {
             ReplayRegion(factory, inkTarget);
         }
+        inkTargetSynced_ = !needsReplay_ && !hasReplayRegion_ && pendingCommits_.empty() &&
+                           !HasUnflushedSegments() && !selectionHidden_ && !drawing_;
     }
     return true;
 }
@@ -2289,11 +2324,13 @@ bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
     needsReplay_ = true; // replaying an empty history == clearing
     hasReplayRegion_ = false;
     pendingFullRedraw_ = true;
+    inkTargetSynced_ = false;
     if (inkTarget != nullptr &&
         RunInkSession(inkTarget, [inkTarget](ID2D1DeviceContext*, ID2D1SolidColorBrush*) {
             inkTarget->Clear(kTransparent);
         })) {
         needsReplay_ = false;
+        inkTargetSynced_ = true;
     }
     return true;
 }
@@ -2305,6 +2342,11 @@ bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
 DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
 {
     if (inkTarget != nullptr) {
+        const bool needDragBitmap = ShowsDraggedGroup() || UsesScaledBitmapPreview();
+        if (needDragBitmap && !dragGroupCacheTried_ && inkTargetSynced_ && !needsReplay_ &&
+            pendingCommits_.empty() && !HasUnflushedSegments() && !drawing_) {
+            TryCaptureDragGroupFromInkTarget(inkTarget);
+        }
         if (hasReplayRegion_ && !pendingCommits_.empty() && !needsReplay_) {
             // The region replay redraws every completed stroke it reaches,
             // just-committed ones included; drawing those again on top would
@@ -2328,13 +2370,16 @@ DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRe
                 DrawPendingInk(factory, inkTarget);
             }
         }
-        if (!selectedIndices_.empty() && !selectionAuraCacheTried_) {
+        inkTargetSynced_ = !needsReplay_ && !hasReplayRegion_ && pendingCommits_.empty() &&
+                           !HasUnflushedSegments() && !selectionHidden_ && !drawing_;
+        if (!selectedIndices_.empty() && !selectionAuraCacheTried_ && !ShowsScaledGroup()) {
             ComPtr<ID2D1Factory> factoryHolder;
             EnsureSelectionAuraCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
         }
-        if (ShowsDraggedGroup() && !dragGroupCacheTried_) {
+        if (needDragBitmap && !dragGroupCacheTried_) {
             ComPtr<ID2D1Factory> factoryHolder;
-            EnsureDragGroupCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
+            EnsureDragGroupCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder),
+                                 /*allowDownsample=*/UsesScaledBitmapPreview());
         }
         if (ShowsLassoLoop() && lassoPreSelectDirty_) {
             ComPtr<ID2D1Factory> factoryHolder;
@@ -2789,6 +2834,36 @@ void StrokeEngine::BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool alt
         scaleSy_ = 1.0f;
         scaledVisualBounds_ = selectionVisualBounds_;
         scaledStrokeBounds_ = selectionBounds_;
+        scaleEdgePadL_ = scaleStartGeomBounds_.left - selectionVisualBounds_.left;
+        scaleEdgePadR_ = selectionVisualBounds_.right - scaleStartGeomBounds_.right;
+        scaleEdgePadT_ = scaleStartGeomBounds_.top - selectionVisualBounds_.top;
+        scaleEdgePadB_ = selectionVisualBounds_.bottom - scaleStartGeomBounds_.bottom;
+        scaleBitmapSourceRect_ =
+            D2D1::RectF(std::floor(selectionBounds_.left), std::floor(selectionBounds_.top),
+                        std::ceil(selectionBounds_.right), std::ceil(selectionBounds_.bottom));
+
+        float maxPad = StrokePad(EffectiveMaxWidth(1.0f, false));
+        size_t totalPoints = 0;
+        size_t complexityCost = 0;
+        for (const size_t idx : selectedIndices_) {
+            if (idx >= completedStrokes_.size()) {
+                continue;
+            }
+            const Stroke& s = completedStrokes_[idx];
+            const float effWidth = EffectiveMaxWidth(s.width, !s.pressures.empty());
+            float pad = StrokePad(effWidth);
+            if (s.tool == ToolType::Arrow) {
+                pad += ArrowHeadLength(s.width, dpiScale_);
+            }
+            maxPad = std::max(maxPad, pad);
+            totalPoints += s.points.size();
+            const bool heavy = !s.pressures.empty() || s.tool == ToolType::Highlighter ||
+                               (s.tool == ToolType::Rectangle && s.cornerRadius > kMinCornerRadius);
+            complexityCost += heavy ? 6u : 1u;
+        }
+        scaleMaxStrokePad_ = maxPad;
+        scaleUseBitmapPreview_ =
+            complexityCost > kScaleLiveVectorMaxCost || totalPoints > kScaleLiveVectorMaxPoints;
     } else if (IsPointInSelection(pt)) {
         selectionDrag_ = altHeld ? SelectionDrag::Clone : SelectionDrag::Move;
     } else {
@@ -2876,6 +2951,7 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
     const bool scaled = engaged && (std::fabs(sx - 1.0f) > 1e-5f || std::fabs(sy - 1.0f) > 1e-5f);
     selectionDrag_ = SelectionDrag::None;
     scaleHandle_ = SelectionHandle::None;
+    scaleUseBitmapPreview_ = false;
     scaleSx_ = 1.0f;
     scaleSy_ = 1.0f;
 
@@ -2987,6 +3063,7 @@ void StrokeEngine::CancelSelectionDrag()
     }
     selectionDrag_ = SelectionDrag::None;
     scaleHandle_ = SelectionHandle::None;
+    scaleUseBitmapPreview_ = false;
     scaleSx_ = 1.0f;
     scaleSy_ = 1.0f;
     lassoPoints_.clear();
@@ -3107,7 +3184,9 @@ void StrokeEngine::SetSelectionHidden(bool hidden)
     }
     selectionHidden_ = hidden;
     if (!selectedIndices_.empty()) {
-        RequestRegionReplay(selectionBounds_);
+        // Hiding leaves inkTarget_ intact until ReplayRegion clears the area on
+        // the next flush, allowing FlushToInkTarget to GPU-copy it first.
+        RequestRegionReplay(selectionBounds_, /*invalidatesInkSync=*/!hidden);
     }
 }
 
@@ -3218,25 +3297,29 @@ void StrokeEngine::UpdateScaleTransform()
     scaleSx_ = std::isfinite(sx) ? sx : 1.0f;
     scaleSy_ = std::isfinite(sy) ? sy : 1.0f;
 
-    const float auraRadius = kSelectionAuraOutlineDip * dpiScale_;
-    bool any = false;
-    D2D1_RECT_F visBounds{};
-    D2D1_RECT_F strokeBounds{};
-    for (const size_t idx : selectedIndices_) {
-        if (idx >= completedStrokes_.size()) {
-            continue;
-        }
-        const Stroke& stroke = completedStrokes_[idx];
-        ScaleStrokePoints(stroke.points, scaleAnchor_, scaleSx_, scaleSy_, scaleScratchPts_);
-        const D2D1_RECT_F vb = TightStrokeBounds(stroke, scaleScratchPts_, dpiScale_, auraRadius);
-        const D2D1_RECT_F sb = StrokeBounds(
-            stroke.tool, EffectiveMaxWidth(stroke.width, !stroke.pressures.empty()), dpiScale_, scaleScratchPts_);
-        visBounds = any ? UnionRect(visBounds, vb) : vb;
-        strokeBounds = any ? UnionRect(strokeBounds, sb) : sb;
-        any = true;
+    // O(1) live bounds update so high-frequency mouse moves never rescan thousands
+    // of strokes or points. Negative scale mirrors left/right or top/bottom pads.
+    const D2D1_RECT_F scaledGeom = ScaleRect(scaleStartGeomBounds_, scaleAnchor_, scaleSx_, scaleSy_);
+    const float padL = (scaleSx_ < 0.0f) ? scaleEdgePadR_ : scaleEdgePadL_;
+    const float padR = (scaleSx_ < 0.0f) ? scaleEdgePadL_ : scaleEdgePadR_;
+    const float padT = (scaleSy_ < 0.0f) ? scaleEdgePadB_ : scaleEdgePadT_;
+    const float padB = (scaleSy_ < 0.0f) ? scaleEdgePadT_ : scaleEdgePadB_;
+    float visL = scaledGeom.left - padL;
+    float visR = scaledGeom.right + padR;
+    if (visL > visR) {
+        const float mid = 0.5f * (visL + visR);
+        visL = mid;
+        visR = mid;
     }
-    scaledVisualBounds_ = visBounds;
-    scaledStrokeBounds_ = strokeBounds;
+    float visT = scaledGeom.top - padT;
+    float visB = scaledGeom.bottom + padB;
+    if (visT > visB) {
+        const float mid = 0.5f * (visT + visB);
+        visT = mid;
+        visB = mid;
+    }
+    scaledVisualBounds_ = D2D1::RectF(visL, visT, visR, visB);
+    scaledStrokeBounds_ = Inflate(scaledGeom, scaleMaxStrokePad_);
 }
 
 bool StrokeEngine::ShowsDraggedGroup() const noexcept
@@ -3248,6 +3331,11 @@ bool StrokeEngine::ShowsDraggedGroup() const noexcept
 bool StrokeEngine::ShowsScaledGroup() const noexcept
 {
     return selectionDrag_ == SelectionDrag::Scale && selectionHidden_;
+}
+
+bool StrokeEngine::UsesScaledBitmapPreview() const noexcept
+{
+    return ShowsScaledGroup() && scaleUseBitmapPreview_;
 }
 
 bool StrokeEngine::ShowsLassoLoop() const noexcept
@@ -3265,7 +3353,11 @@ bool StrokeEngine::ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const
     const float boxReach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
     if (ShowsScaledGroup()) {
         const D2D1_RECT_F boxBounds = Inflate(CurrentSelectionBox(), boxReach);
-        const D2D1_RECT_F strokeBounds = Inflate(scaledStrokeBounds_, kDirtyExtraPad);
+        D2D1_RECT_F strokeBounds = Inflate(scaledStrokeBounds_, kDirtyExtraPad);
+        if (scaleUseBitmapPreview_) {
+            const D2D1_RECT_F scaledBmp = ScaleRect(scaleBitmapSourceRect_, scaleAnchor_, scaleSx_, scaleSy_);
+            strokeBounds = UnionRect(strokeBounds, Inflate(scaledBmp, 2.0f + kDirtyExtraPad));
+        }
         bounds = UnionRect(boxBounds, strokeBounds);
         return true;
     }
@@ -3337,10 +3429,87 @@ void StrokeEngine::RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange)
     lassoOverlayValid_ = showLasso;
 }
 
+// Fast GPU path: copies the selection region straight from `inkTarget` when it
+// holds all completed strokes cleanly and no unselected stroke touches the box.
+bool StrokeEngine::TryCaptureDragGroupFromInkTarget(ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (inkTarget == nullptr || selectedIndices_.empty()) {
+        return false;
+    }
+    ComPtr<ID2D1Bitmap> inkBitmap;
+    if (FAILED(inkTarget->GetBitmap(&inkBitmap)) || !inkBitmap) {
+        return false;
+    }
+    const D2D1_SIZE_U inkPx = inkBitmap->GetPixelSize();
+    const float inkW = static_cast<float>(inkPx.width);
+    const float inkH = static_cast<float>(inkPx.height);
+
+    D2D1_RECT_F rect = D2D1::RectF(std::floor(selectionBounds_.left), std::floor(selectionBounds_.top),
+                                   std::ceil(selectionBounds_.right), std::ceil(selectionBounds_.bottom));
+    if (UsesScaledBitmapPreview()) {
+        rect.left = std::clamp(rect.left, 0.0f, inkW);
+        rect.top = std::clamp(rect.top, 0.0f, inkH);
+        rect.right = std::clamp(rect.right, 0.0f, inkW);
+        rect.bottom = std::clamp(rect.bottom, 0.0f, inkH);
+    } else if (rect.left < 0.0f || rect.top < 0.0f || rect.right > inkW || rect.bottom > inkH) {
+        return false;
+    }
+
+    const float width = rect.right - rect.left;
+    const float height = rect.bottom - rect.top;
+    const float maxSide = static_cast<float>(inkTarget->GetMaximumBitmapSize());
+    const float canvasArea = static_cast<float>(canvasWidth_) * static_cast<float>(canvasHeight_);
+    const float maxArea = kDragCacheMaxCanvasAreas * canvasArea;
+    if (!(width >= 1.0f && height >= 1.0f) || width > maxSide || height > maxSide || width * height > maxArea) {
+        return false;
+    }
+
+    size_t sel = 0;
+    for (size_t i = 0; i < completedStrokes_.size(); ++i) {
+        while (sel < selectedIndices_.size() && selectedIndices_[sel] < i) {
+            ++sel;
+        }
+        if (sel < selectedIndices_.size() && selectedIndices_[sel] == i) {
+            continue;
+        }
+        if (RectsIntersect(CachedBounds(completedStrokes_[i], dpiScale_), rect)) {
+            return false;
+        }
+    }
+
+    const UINT32 pxW = static_cast<UINT32>(width);
+    const UINT32 pxH = static_cast<UINT32>(height);
+    float dpiX = 96.0f;
+    float dpiY = 96.0f;
+    inkBitmap->GetDpi(&dpiX, &dpiY);
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(inkBitmap->GetPixelFormat(), dpiX, dpiY);
+    ComPtr<ID2D1Bitmap> copied;
+    HRESULT hr = inkTarget->CreateBitmap(D2D1::SizeU(pxW, pxH), nullptr, 0, &props, &copied);
+    if (FAILED(hr) || !copied) {
+        DebugLogHr(L"StrokeEngine: CreateBitmap (drag group copy)", hr);
+        return false;
+    }
+
+    const D2D1_POINT_2U dstOrigin = D2D1::Point2U(0, 0);
+    const D2D1_RECT_U srcRect = D2D1::RectU(static_cast<UINT32>(rect.left), static_cast<UINT32>(rect.top),
+                                            static_cast<UINT32>(rect.right), static_cast<UINT32>(rect.bottom));
+    hr = copied->CopyFromBitmap(&dstOrigin, inkBitmap.Get(), &srcRect);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CopyFromBitmap (drag group)", hr);
+        return false;
+    }
+
+    dragGroupBitmap_ = std::move(copied);
+    dragGroupRect_ = rect;
+    dragGroupCacheTried_ = true;
+    return true;
+}
+
 // Renders the dragged group once into a bitmap covering its whole-pixel
 // bounds. Drag offsets are whole pixels too, so blitting it with
 // nearest-neighbor sampling reproduces direct drawing pixel for pixel.
-void StrokeEngine::EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory)
+void StrokeEngine::EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory,
+                                          bool allowDownsample)
 {
     dragGroupCacheTried_ = true;
     const D2D1_RECT_F rect = D2D1::RectF(std::floor(selectionBounds_.left), std::floor(selectionBounds_.top),
@@ -3350,11 +3519,23 @@ void StrokeEngine::EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D
     const float maxSide = static_cast<float>(inkTarget->GetMaximumBitmapSize());
     const float canvasArea = static_cast<float>(canvasWidth_) * static_cast<float>(canvasHeight_);
     const float maxArea = kDragCacheMaxCanvasAreas * canvasArea;
-    if (!(width >= 1.0f && height >= 1.0f) || width > maxSide || height > maxSide || width * height > maxArea) {
+    if (!(width >= 1.0f && height >= 1.0f)) {
         return;
     }
+    UINT32 pxW = static_cast<UINT32>(width);
+    UINT32 pxH = static_cast<UINT32>(height);
+    if (width > maxSide || height > maxSide || width * height > maxArea) {
+        if (!allowDownsample || maxSide < 1.0f || maxArea < 1.0f) {
+            return;
+        }
+        const float sideLimit = std::min(maxSide / width, maxSide / height);
+        const float areaLimit = std::sqrt(maxArea / (width * height));
+        const float downsample = std::min(sideLimit, areaLimit);
+        pxW = std::max<UINT32>(1u, static_cast<UINT32>(std::floor(width * downsample)));
+        pxH = std::max<UINT32>(1u, static_cast<UINT32>(std::floor(height * downsample)));
+    }
 
-    const D2D1_SIZE_U pixels = D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height));
+    const D2D1_SIZE_U pixels = D2D1::SizeU(pxW, pxH);
     const D2D1_PIXEL_FORMAT format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
     ComPtr<ID2D1BitmapRenderTarget> target;
     HRESULT hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
@@ -3365,9 +3546,14 @@ void StrokeEngine::EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D
     }
     const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
                                     [this](size_t i) { return completedStrokes_[i].dashed; });
+    const D2D1_MATRIX_3X2_F xf =
+        (pxW != static_cast<UINT32>(width) || pxH != static_cast<UINT32>(height))
+            ? (D2D1::Matrix3x2F::Translation(-rect.left, -rect.top) *
+               D2D1::Matrix3x2F::Scale(static_cast<float>(pxW) / width, static_cast<float>(pxH) / height))
+            : D2D1::Matrix3x2F::Translation(-rect.left, -rect.top);
     const bool drawn = RunInkSession(target.Get(), [&](ID2D1DeviceContext*, ID2D1SolidColorBrush* brush) {
         target->Clear(kTransparent);
-        target->SetTransform(D2D1::Matrix3x2F::Translation(-rect.left, -rect.top));
+        target->SetTransform(xf);
         DrawContext dc;
         dc.factory = factory;
         dc.target = target.Get();
@@ -3687,21 +3873,30 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
         }
         context->SetTransform(previous);
     } else if (ShowsScaledGroup()) {
-        // Live vector preview keeps constant stroke widths (never bitmap-stretched).
-        const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
-                                        [this](size_t i) { return completedStrokes_[i].dashed; });
-        DrawContext dc;
-        dc.factory = factory;
-        dc.target = context;
-        dc.brush = brush;
-        dc.style = roundStyle;
-        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
-        dc.dpiScale = s;
-        for (const size_t i : selectedIndices_) {
-            const Stroke& stroke = completedStrokes_[i];
-            ScaleStrokePoints(stroke.points, scaleAnchor_, scaleSx_, scaleSy_, scaleScratchPts_);
-            DrawStroke(dc, stroke, scaleScratchPts_, /*opaqueMask=*/false, /*extraRadius=*/0.0f,
-                       /*allowPressure=*/true);
+        if (scaleUseBitmapPreview_ && dragGroupBitmap_) {
+            D2D1_MATRIX_3X2_F previous{};
+            context->GetTransform(&previous);
+            context->SetTransform(D2D1::Matrix3x2F::Scale(scaleSx_, scaleSy_, scaleAnchor_) * previous);
+            context->DrawBitmap(dragGroupBitmap_.Get(), &dragGroupRect_, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR,
+                                nullptr, nullptr);
+            context->SetTransform(previous);
+        } else {
+            // Live vector preview keeps constant stroke widths (never bitmap-stretched).
+            const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                            [this](size_t i) { return completedStrokes_[i].dashed; });
+            DrawContext dc;
+            dc.factory = factory;
+            dc.target = context;
+            dc.brush = brush;
+            dc.style = roundStyle;
+            dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+            dc.dpiScale = s;
+            for (const size_t i : selectedIndices_) {
+                const Stroke& stroke = completedStrokes_[i];
+                ScaleStrokePoints(stroke.points, scaleAnchor_, scaleSx_, scaleSy_, scaleScratchPts_);
+                DrawStroke(dc, stroke, scaleScratchPts_, /*opaqueMask=*/false, /*extraRadius=*/0.0f,
+                           /*allowPressure=*/true);
+            }
         }
     }
 
@@ -4216,8 +4411,11 @@ void StrokeEngine::AddDirty(const D2D1_RECT_F& rect) noexcept
 
 // Schedules a rebuild of `region` on the next flush (or the synchronous replay
 // in Undo / Redo). Regions accumulate until consumed.
-void StrokeEngine::RequestRegionReplay(const D2D1_RECT_F& region)
+void StrokeEngine::RequestRegionReplay(const D2D1_RECT_F& region, bool invalidatesInkSync)
 {
+    if (invalidatesInkSync) {
+        inkTargetSynced_ = false;
+    }
     if (IsRectEmpty(region)) {
         return;
     }

@@ -222,6 +222,7 @@ private:
     D2D1_POINT_2F DragOffset() const noexcept;
     bool ShowsDraggedGroup() const noexcept;
     bool ShowsScaledGroup() const noexcept;
+    bool UsesScaledBitmapPreview() const noexcept;
     bool ShowsLassoLoop() const noexcept;
     bool ExtendLasso(D2D1_POINT_2F pt, D2D1_RECT_F& changed);
     int HitTopmostStroke(D2D1_POINT_2F pt) const;
@@ -237,7 +238,9 @@ private:
     float LassoOverlayPad() const noexcept;
     bool HasSelectionOverlay() const noexcept;
     void RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange = nullptr);
-    void EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
+    bool TryCaptureDragGroupFromInkTarget(ID2D1BitmapRenderTarget* inkTarget);
+    void EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory,
+                              bool allowDownsample = false);
     void ReleaseDragGroupCache() noexcept;
     void EnsureSelectionAuraCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
     void ReleaseSelectionAuraCache() noexcept;
@@ -259,7 +262,7 @@ private:
     void DrawVirtualCursor(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const;
     void AddDirty(const D2D1_RECT_F& rect) noexcept;
 
-    void RequestRegionReplay(const D2D1_RECT_F& region);
+    void RequestRegionReplay(const D2D1_RECT_F& region, bool invalidatesInkSync = true);
     bool ReplayAll(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget);
     // Clears and redraws only pendingReplayRegion_ (strokes whose cached bounds
     // intersect it), so erasing / undoing one stroke costs O(local ink), not
@@ -287,6 +290,7 @@ private:
     bool needsReplay_ = false;           // full ink-layer rebuild (wins over a region)
     D2D1_RECT_F pendingReplayRegion_{};  // whole-pixel area to rebuild, valid when hasReplayRegion_
     bool hasReplayRegion_ = false;
+    bool inkTargetSynced_ = false;       // true when inkTarget_ matches all unhidden completedStrokes_
 
     // Active stroke. Freehand tools keep every (filtered) point even while in
     // Shift straight-line mode, so releasing Shift restores the freehand path.
@@ -332,6 +336,13 @@ private:
     float scaleSy_ = 1.0f;
     D2D1_RECT_F scaledVisualBounds_{};    // live tight visual bounds during corner scale
     D2D1_RECT_F scaledStrokeBounds_{};    // live conservative stroke bounds during corner scale
+    float scaleEdgePadL_ = 0.0f;          // visual-bounds margin around scaleStartGeomBounds_
+    float scaleEdgePadR_ = 0.0f;
+    float scaleEdgePadT_ = 0.0f;
+    float scaleEdgePadB_ = 0.0f;
+    float scaleMaxStrokePad_ = 0.0f;      // worst conservative stroke pad across selected strokes
+    D2D1_RECT_F scaleBitmapSourceRect_{}; // initial whole-pixel source rect of cached scale bitmap
+    bool scaleUseBitmapPreview_ = false;  // heavy selections preview via GPU-scaled dragGroupBitmap_
     // The loop's last vertex is always the exact pointer position; earlier
     // vertices are kept only where the path bends (see ExtendLasso()).
     std::vector<D2D1_POINT_2F> lassoPoints_;
