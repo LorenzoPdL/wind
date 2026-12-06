@@ -295,7 +295,8 @@ private:
 
     // Lasso selection (ascending completedStrokes_ indices) and its drags.
     std::vector<size_t> selectedIndices_;
-    D2D1_RECT_F selectionBounds_{}; // union of the selected strokes' cached bounds
+    D2D1_RECT_F selectionBounds_{};       // conservative union of cached stroke bounds (replay / dirty rects)
+    D2D1_RECT_F selectionVisualBounds_{}; // exact tight union of strokes + aura outline (selection box)
     SelectionDrag selectionDrag_ = SelectionDrag::None;
     // The loop's last vertex is always the exact pointer position; earlier
     // vertices are kept only where the path bends (see ExtendLasso()).

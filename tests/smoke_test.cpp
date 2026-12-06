@@ -1082,7 +1082,9 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         CHECK(blueAt(190, 100) < 30); // stroke interior is knocked out (pure red + faint box tint)
 
         // Left border of the selection box (between A and B, away from both
-        // stroke auras and corner brackets) must alternate bright dashes and clear gaps.
+        // stroke auras and corner brackets) must hug the aura outline with zero
+        // extra padding (80 - 2 half-width - 3.5 outline - 0.75 half-border = 73.75)
+        // and alternate bright dashes and clear gaps.
         UINT borderX = 0;
         int bestBlue = 0;
         for (UINT x = 66; x <= 78; ++x) {
@@ -1096,6 +1098,9 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
             }
         }
         CHECK(bestBlue > 120);
+        CHECK(borderX == 73 || borderX == 74); // flush against the 3.5 px aura outline (no extra pad)
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(71.0f, 160.0f))); // outside the tight box
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(75.0f, 160.0f)));  // inside the tight box
         int dashPx = 0;
         int gapPx = 0;
         for (UINT y = 125; y <= 195; ++y) {

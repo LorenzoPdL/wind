@@ -86,8 +86,7 @@ constexpr float kSelectPickRadiusDip = 6.0f;  // click-select tolerance around t
 constexpr float kLassoSimplifyToleranceDip = 0.75f;
 constexpr size_t kLassoMaxRun = 64; // samples one chord may absorb (bounds per-sample cost)
 constexpr float kDuplicateOffsetDip = 16.0f;  // Ctrl+D / paste step
-constexpr float kSelectionBoxPadDip = 4.0f;
-constexpr float kSelectionBoxRadiusDip = 5.0f;
+constexpr float kSelectionBoxRadiusDip = 4.0f;
 constexpr float kSelectionBorderDip = 1.5f;
 constexpr float kSelectionHaloDip = 3.5f;
 constexpr float kSelectionCornerArmDip = 11.0f;
@@ -1396,6 +1395,125 @@ void TranslateStroke(Stroke& s, float dx, float dy, float dpiScale) noexcept
         p.y += dy;
     }
     s.bounds = ComputeStrokeBounds(s, dpiScale);
+}
+
+// Exact tight bounds of a stroke plus its `extraRadius` outline (no dirty-rect
+// padding), so the dashed selection box hugs the rendered aura outline directly.
+D2D1_RECT_F TightStrokeBounds(const Stroke& s, float dpiScale, float extraRadius)
+{
+    if (s.points.empty()) {
+        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    bool any = false;
+    D2D1_RECT_F r{};
+    const auto includeDisc = [&](D2D1_POINT_2F pt, float rad) noexcept {
+        const D2D1_RECT_F d = D2D1::RectF(pt.x - rad, pt.y - rad, pt.x + rad, pt.y + rad);
+        r = any ? UnionRect(r, d) : d;
+        any = true;
+    };
+    const auto& pts = s.points;
+
+    switch (s.tool) {
+    case ToolType::Pen:
+    case ToolType::Highlighter:
+    case ToolType::Eraser: {
+        const bool hasPressure = !s.pressures.empty() && s.pressures.size() == pts.size();
+        if (pts.size() == 1) {
+            const float w = hasPressure ? PressureWidth(s.width, s.pressures[0]) : s.width;
+            includeDisc(pts[0], w * 0.5f + extraRadius);
+            return r;
+        }
+        if (hasPressure) {
+            thread_local std::vector<PressureSample> samples;
+            const bool straight = pts.size() == 2;
+            BuildPressureSamples(s.width, straight ? false : s.smoothed, pts, s.pressures, 0, pts.size() - 1, true,
+                                 samples);
+            for (const PressureSample& sample : samples) {
+                includeDisc(sample.pt, sample.r + extraRadius);
+            }
+            return r;
+        }
+        const float rad = s.width * 0.5f + extraRadius;
+        if (!s.smoothed || pts.size() <= 2) {
+            for (const D2D1_POINT_2F& p : pts) {
+                includeDisc(p, rad);
+            }
+            return r;
+        }
+        // Smoothed freehand: leading line P[0]->Mid(0,1), quadratic pieces
+        // Mid(k-1,k) -- P[k] -- Mid(k,k+1), trailing line Mid(n-1,n)->P[n].
+        includeDisc(pts.front(), rad);
+        includeDisc(pts.back(), rad);
+        const size_t n = pts.size() - 1;
+        for (size_t k = 1; k < n; ++k) {
+            const D2D1_POINT_2F q0 = Mid(pts[k - 1], pts[k]);
+            const D2D1_POINT_2F q2 = Mid(pts[k], pts[k + 1]);
+            includeDisc(q0, rad);
+            includeDisc(q2, rad);
+            const float dxDenom = q0.x - 2.0f * pts[k].x + q2.x;
+            if (std::fabs(dxDenom) > 1e-6f) {
+                const float tx = (q0.x - pts[k].x) / dxDenom;
+                if (tx > 0.0f && tx < 1.0f) {
+                    includeDisc(EvalQuadratic(q0, pts[k], q2, tx), rad);
+                }
+            }
+            const float dyDenom = q0.y - 2.0f * pts[k].y + q2.y;
+            if (std::fabs(dyDenom) > 1e-6f) {
+                const float ty = (q0.y - pts[k].y) / dyDenom;
+                if (ty > 0.0f && ty < 1.0f) {
+                    includeDisc(EvalQuadratic(q0, pts[k], q2, ty), rad);
+                }
+            }
+        }
+        return r;
+    }
+    case ToolType::Line: {
+        const float rad = s.width * 0.5f + extraRadius;
+        includeDisc(pts.front(), rad);
+        includeDisc(pts.back(), rad);
+        return r;
+    }
+    case ToolType::Arrow: {
+        const D2D1_POINT_2F start = pts.front();
+        const D2D1_POINT_2F tip = pts.back();
+        const float dx = tip.x - start.x;
+        const float dy = tip.y - start.y;
+        const float len = std::hypot(dx, dy);
+        const float shaftRad = s.width * 0.5f + extraRadius;
+        if (len < kDegenerateLength) {
+            includeDisc(tip, shaftRad);
+            return r;
+        }
+        const float ux = dx / len;
+        const float uy = dy / len;
+        const float headLen = ClampedArrowHeadLength(s.width, dpiScale, len, s.doubleArrow);
+        const float inset = headLen * kArrowShaftInsetRatio;
+        const float shaftFrom = s.doubleArrow ? inset : 0.0f;
+        const float shaftTo = len - inset;
+        if (shaftTo - shaftFrom > kDegenerateLength) {
+            includeDisc(D2D1::Point2F(start.x + ux * shaftFrom, start.y + uy * shaftFrom), shaftRad);
+            includeDisc(D2D1::Point2F(start.x + ux * shaftTo, start.y + uy * shaftTo), shaftRad);
+        }
+        const float headRad = std::max(1.0f, s.width * 0.35f) * 0.5f + extraRadius;
+        const auto addHead = [&](D2D1_POINT_2F hTip, float hx, float hy) {
+            for (const D2D1_POINT_2F& v : ArrowHeadTriangle(hTip, hx, hy, headLen)) {
+                includeDisc(v, headRad);
+            }
+        };
+        addHead(tip, ux, uy);
+        if (s.doubleArrow) {
+            addHead(start, -ux, -uy);
+        }
+        return r;
+    }
+    case ToolType::Rectangle:
+    case ToolType::Ellipse: {
+        const D2D1_RECT_F box = NormalizedRect(pts.front(), pts.back());
+        return Inflate(box, s.width * 0.5f + extraRadius);
+    }
+    default:
+        return Inflate(CachedBounds(s, dpiScale), extraRadius);
+    }
 }
 
 // Eraser strokes replace ink with transparent pixels: PRIMITIVE_BLEND_COPY with
@@ -2752,9 +2870,14 @@ void StrokeEngine::SetSelection(std::vector<size_t> indices)
     });
     selectedIndices_ = std::move(indices);
     selectionBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    selectionVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    const float auraRadius = kSelectionAuraOutlineDip * dpiScale_;
     for (size_t k = 0; k < selectedIndices_.size(); ++k) {
-        const D2D1_RECT_F b = CachedBounds(completedStrokes_[selectedIndices_[k]], dpiScale_);
+        const Stroke& stroke = completedStrokes_[selectedIndices_[k]];
+        const D2D1_RECT_F b = CachedBounds(stroke, dpiScale_);
+        const D2D1_RECT_F vb = TightStrokeBounds(stroke, dpiScale_, auraRadius);
         selectionBounds_ = (k == 0) ? b : UnionRect(selectionBounds_, b);
+        selectionVisualBounds_ = (k == 0) ? vb : UnionRect(selectionVisualBounds_, vb);
     }
     ReleaseSelectionAuraCache();
     RefreshSelectionOverlay();
@@ -2772,9 +2895,12 @@ void StrokeEngine::SetSelectionHidden(bool hidden)
     }
 }
 
+// Hugs the outer contour of the per-stroke alpha outline with zero gap:
+// offsetting by half the dashed border width places the border's inner edge
+// flush against the aura outline.
 D2D1_RECT_F StrokeEngine::SelectionBox() const noexcept
 {
-    return Inflate(selectionBounds_, kSelectionBoxPadDip * dpiScale_);
+    return Inflate(selectionVisualBounds_, 0.5f * kSelectionBorderDip * dpiScale_);
 }
 
 bool StrokeEngine::ShowsDraggedGroup() const noexcept
