@@ -2055,6 +2055,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
 
         if (activePenId_ == pointerId && strokeEngine_.IsDrawing()) {
             const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
             UINT32 count = std::min<UINT32>(std::max<UINT32>(penInfo.pointerInfo.historyCount, 1u), 64u);
             std::array<POINTER_PEN_INFO, 64> history{};
             if (count > 1 && GetPointerPenInfoHistory(pointerId, &count, history.data()) && count > 0) {
@@ -2063,12 +2064,12 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
                     const POINTER_PEN_INFO& sample = history[i - 1];
                     const D2D1_POINT_2F pt = PointerToCanvasPoint(sample.pointerInfo);
                     lastPointerPos_ = pt;
-                    strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(sample));
+                    strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(sample), altHeld);
                 }
             } else {
                 const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
                 lastPointerPos_ = pt;
-                strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(penInfo));
+                strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(penInfo), altHeld);
             }
         } else {
             if (scaledCursorActive_ && !strokeEngine_.IsDrawing()) {
@@ -2078,8 +2079,9 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
             }
             UpdatePenInvertedState(penInfo);
             const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
             lastPointerPos_ = pt;
-            strokeEngine_.UpdateCursor(pt, true);
+            strokeEngine_.UpdateCursor(pt, true, altHeld);
         }
         return true;
     }
@@ -2096,9 +2098,10 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
             const D2D1_POINT_2F pt = gotInfo ? PointerToCanvasPoint(penInfo.pointerInfo) : lastPointerPos_;
             const float pressure = gotInfo ? ExtractPenPressure(penInfo) : -1.0f;
             const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
             lastPointerPos_ = pt;
             activePenId_ = 0;
-            strokeEngine_.EndStroke(pt, shiftHeld, pressure);
+            strokeEngine_.EndStroke(pt, shiftHeld, pressure, altHeld);
             NotifyStateChanged();
             if (strokeEngine_.GetState().tool == ToolType::Lasso) {
                 RequestCursorRefresh();
@@ -2383,11 +2386,12 @@ void FreezeCanvas::HandleRawInput(HRAWINPUT input) {
 
     PinHiddenCursor();
     strokeEngine_.SetVirtualCursor(virtualPos_, true);
+    const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (drawing) {
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        strokeEngine_.AddStrokePoint(virtualPos_, shiftHeld);
+        strokeEngine_.AddStrokePoint(virtualPos_, shiftHeld, -1.0f, altHeld);
     } else {
-        strokeEngine_.UpdateCursor(virtualPos_, true); // eraser ring at scaled speed
+        strokeEngine_.UpdateCursor(virtualPos_, true, altHeld); // eraser ring / snap preview at scaled speed
     }
 }
 
@@ -2474,13 +2478,25 @@ bool FreezeCanvas::HandleKey(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!active_) {
             return false;
         }
-        if (vk == VK_MENU && strokeEngine_.GetState().tool == ToolType::Lasso) {
-            // Alt is the Lasso clone modifier; a lone Alt press / release must
-            // not reach DefWindowProc, which would arm keyboard menu mode.
+        const ToolType currentTool = strokeEngine_.GetState().tool;
+        const bool isShapeTool = currentTool == ToolType::Line || currentTool == ToolType::Arrow ||
+                                 currentTool == ToolType::Rectangle || currentTool == ToolType::Ellipse;
+        if (vk == VK_MENU && (currentTool == ToolType::Lasso || isShapeTool)) {
+            // Alt is the Lasso clone / Shape snap-bypass modifier; a lone Alt
+            // press / release must not reach DefWindowProc (keyboard menu mode).
+            if (isShapeTool) {
+                if (strokeEngine_.IsDrawing()) {
+                    const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld, -1.0f, true);
+                } else {
+                    strokeEngine_.UpdateCursor(lastPointerPos_, true, true);
+                }
+            }
             return true;
         }
         if (vk == VK_SHIFT && strokeEngine_.IsDrawing()) {
-            strokeEngine_.AddStrokePoint(lastPointerPos_, true);
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            strokeEngine_.AddStrokePoint(lastPointerPos_, true, -1.0f, altHeld);
             return true;
         }
         if (uiCapturingInput_) {
@@ -2495,10 +2511,22 @@ bool FreezeCanvas::HandleKey(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return true;
             }
             if (vk == VK_SHIFT && strokeEngine_.IsDrawing()) {
-                strokeEngine_.AddStrokePoint(lastPointerPos_, false);
+                const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                strokeEngine_.AddStrokePoint(lastPointerPos_, false, -1.0f, altHeld);
                 return true;
             }
-            if (vk == VK_MENU && strokeEngine_.GetState().tool == ToolType::Lasso) {
+            const ToolType currentTool = strokeEngine_.GetState().tool;
+            const bool isShapeTool = currentTool == ToolType::Line || currentTool == ToolType::Arrow ||
+                                     currentTool == ToolType::Rectangle || currentTool == ToolType::Ellipse;
+            if (vk == VK_MENU && (currentTool == ToolType::Lasso || isShapeTool)) {
+                if (isShapeTool) {
+                    if (strokeEngine_.IsDrawing()) {
+                        const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                        strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld, -1.0f, false);
+                    } else {
+                        strokeEngine_.UpdateCursor(lastPointerPos_, true, false);
+                    }
+                }
                 return true;
             }
         }
@@ -2798,7 +2826,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                 static_cast<float>(GET_Y_LPARAM(lParam)));
                 const bool shiftHeld = (wParam & MK_SHIFT) != 0;
-                strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld);
+                const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld, -1.0f, altHeld);
                 if (GetCapture() == hwnd_) {
                     EnforceCanvasCursor();
                 }
@@ -2817,8 +2846,9 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         pt = D2D1::Point2F(static_cast<float>(live.x), static_cast<float>(live.y));
                     }
                 }
+                const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
                 lastPointerPos_ = pt;
-                strokeEngine_.UpdateCursor(pt, inside);
+                strokeEngine_.UpdateCursor(pt, inside, altHeld);
             }
         }
         return 0;
@@ -2838,7 +2868,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                                   : D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                   static_cast<float>(GET_Y_LPARAM(lParam)));
             const bool shiftHeld = (wParam & MK_SHIFT) != 0;
-            strokeEngine_.EndStroke(lastPointerPos_, shiftHeld);
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            strokeEngine_.EndStroke(lastPointerPos_, shiftHeld, -1.0f, altHeld);
         }
         if (scaledCursorActive_) {
             const POINT screenPt{ activeMonitor_.bounds.left + std::lround(virtualPos_.x),

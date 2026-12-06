@@ -148,6 +148,8 @@ struct AppConfig {
     bool shapeDashed = false;
     float rectCornerRadiusDip = 8.0f; // 0.0 (sharp) .. 28.0 (rounded)
     bool arrowDoubleHeaded = false;
+    bool shapeSnapEnabled = true;
+    float shapeSnapRadiusDip = 12.0f; // 4.0 .. 32.0 DIPs
 
     // --- Custom Palette (6 editable swatches) ---
     std::array<D2D1_COLOR_F, kColorPaletteCount> palette = kColorPalette;
@@ -198,6 +200,7 @@ struct AppConfig {
 
         shapeFillAlpha = ClampSetting(shapeFillAlpha, 0.08f, 0.65f, defaults.shapeFillAlpha);
         rectCornerRadiusDip = ClampSetting(rectCornerRadiusDip, 0.0f, 28.0f, defaults.rectCornerRadiusDip);
+        shapeSnapRadiusDip = ClampSetting(shapeSnapRadiusDip, 4.0f, 32.0f, defaults.shapeSnapRadiusDip);
 
         for (D2D1_COLOR_F& c : palette) {
             c.r = ClampSetting(c.r, 0.0f, 1.0f, 1.0f);
@@ -250,6 +253,8 @@ inline bool operator==(const AppConfig& a, const AppConfig& b) noexcept {
         a.shapeDashed != b.shapeDashed ||
         !FloatNearlyEqual(a.rectCornerRadiusDip, b.rectCornerRadiusDip) ||
         a.arrowDoubleHeaded != b.arrowDoubleHeaded ||
+        a.shapeSnapEnabled != b.shapeSnapEnabled ||
+        !FloatNearlyEqual(a.shapeSnapRadiusDip, b.shapeSnapRadiusDip) ||
         a.hotkeyToggleFreeze != b.hotkeyToggleFreeze ||
         a.hotkeyRadialMenu != b.hotkeyRadialMenu ||
         a.hotkeyUndo != b.hotkeyUndo ||

@@ -159,31 +159,34 @@ constexpr int kCtlFillOpacity = 22;
 constexpr int kCtlDashedToggle = 23;
 constexpr int kCtlCornerRadius = 24;
 constexpr int kCtlDoubleArrowToggle = 25;
+constexpr int kCtlSnapToggle = 26;
+constexpr int kCtlSnapRadius = 27;
 // Colors.
-constexpr int kCtlSwatch0 = 26; // .. 31
-constexpr int kCtlSvSquare = 32;
-constexpr int kCtlHue = 33;
-constexpr int kCtlHexField = 34;
-constexpr int kCtlResetPalette = 35;
+constexpr int kCtlSwatch0 = 28; // .. 33
+constexpr int kCtlSvSquare = 34;
+constexpr int kCtlHue = 35;
+constexpr int kCtlHexField = 36;
+constexpr int kCtlResetPalette = 37;
 // Hotkeys (7 actions x 2 slots: Primary + Secondary).
-constexpr int kCtlHotkeyBind0 = 36;  // .. 49 (14 binding pills)
-constexpr int kCtlHotkeyClear0 = 50; // .. 63 (14 clear buttons)
-constexpr int kCtlResetHotkeys = 64;
+constexpr int kCtlHotkeyBind0 = 38;  // .. 51 (14 binding pills)
+constexpr int kCtlHotkeyClear0 = 52; // .. 65 (14 clear buttons)
+constexpr int kCtlResetHotkeys = 66;
 // Overlay.
-constexpr int kCtlGlowToggle = 65;
-constexpr int kCtlGlowIntensity = 66;
-constexpr int kCtlRememberCanvasToggle = 67;
-constexpr int kCtlPenPressureToggle = 68;
-constexpr int kCtlShowUiCaptureToggle = 69;
-constexpr int kCtlResetAll = 70;
+constexpr int kCtlGlowToggle = 67;
+constexpr int kCtlGlowIntensity = 68;
+constexpr int kCtlRememberCanvasToggle = 69;
+constexpr int kCtlPenPressureToggle = 70;
+constexpr int kCtlShowUiCaptureToggle = 71;
+constexpr int kCtlResetAll = 72;
 // Typeable readout pill of every slider (same order as kSliderControls).
-constexpr int kCtlReadout0 = 71; // .. 79
-constexpr int kCtlCount = 80;
+constexpr int kCtlReadout0 = 73; // .. 82
+constexpr int kCtlCount = 83;
 
 constexpr int kSliderControls[] = {
     kCtlSmoothStrength, kCtlDrawingSensitivity, kCtlHighlighterOpacity,
     kCtlPresetSmall,    kCtlPresetMedium,       kCtlPresetLarge,
-    kCtlFillOpacity,    kCtlCornerRadius,       kCtlGlowIntensity,
+    kCtlFillOpacity,    kCtlCornerRadius,       kCtlSnapRadius,
+    kCtlGlowIntensity,
 };
 constexpr int kSliderCount = static_cast<int>(std::size(kSliderControls));
 static_assert(kCtlReadout0 + kSliderCount == kCtlCount, "readout ids out of sync");
@@ -268,7 +271,7 @@ constexpr DipRect kPresetLabelRect{ kColL, 310.0f, 290.0f, 332.0f };
 constexpr DipRect kPresetSegTrack{ 330.0f, 310.0f, kColR, 332.0f };
 
 // Shapes tab.
-constexpr DipRect kShapePreviewRect{ kColL, 290.0f, kColR, 438.0f };
+constexpr DipRect kShapePreviewRect{ kColL, 314.0f, kColR, 438.0f };
 
 // Colors tab.
 constexpr float kSwatchCenterX = kColCenter;
@@ -357,8 +360,9 @@ bool SliderLayoutFor(int control, SliderLayout& out) {
     case kCtlPresetSmall: out = inlineRow(344.0f); return true;
     case kCtlPresetMedium: out = inlineRow(376.0f); return true;
     case kCtlPresetLarge: out = inlineRow(408.0f); return true;
-    case kCtlFillOpacity: out = twoLine(102.0f); return true;
-    case kCtlCornerRadius: out = twoLine(190.0f); return true;
+    case kCtlFillOpacity: out = compactTwoLine(92.0f); return true;
+    case kCtlCornerRadius: out = compactTwoLine(164.0f); return true;
+    case kCtlSnapRadius: out = compactTwoLine(266.0f); return true;
     case kCtlGlowIntensity: out = twoLine(102.0f); return true;
     default: return false;
     }
@@ -367,9 +371,10 @@ bool SliderLayoutFor(int control, SliderLayout& out) {
 bool ToggleRowFor(int control, DipRect& out) {
     switch (control) {
     case kCtlSmoothToggle: out = { kColL, 66.0f, kColR, 88.0f }; return true;
-    case kCtlFillToggle: out = { kColL, 68.0f, kColR, 92.0f }; return true;
-    case kCtlDashedToggle: out = { kColL, 156.0f, kColR, 180.0f }; return true;
-    case kCtlDoubleArrowToggle: out = { kColL, 244.0f, kColR, 268.0f }; return true;
+    case kCtlFillToggle: out = { kColL, 64.0f, kColR, 86.0f }; return true;
+    case kCtlDashedToggle: out = { kColL, 136.0f, kColR, 158.0f }; return true;
+    case kCtlDoubleArrowToggle: out = { kColL, 208.0f, kColR, 230.0f }; return true;
+    case kCtlSnapToggle: out = { kColL, 238.0f, kColR, 260.0f }; return true;
     case kCtlGlowToggle: out = { kColL, 68.0f, kColR, 92.0f }; return true;
     case kCtlRememberCanvasToggle: out = { kColL, 192.0f, kColR, 216.0f }; return true;
     case kCtlPenPressureToggle: out = { kColL, 224.0f, kColR, 248.0f }; return true;
@@ -414,7 +419,7 @@ int ControlTab(int control) {
     if (control >= kCtlSmoothToggle && control <= kCtlPresetLarge) {
         return kTabBrush;
     }
-    if (control >= kCtlFillToggle && control <= kCtlDoubleArrowToggle) {
+    if (control >= kCtlFillToggle && control <= kCtlSnapRadius) {
         return kTabShapes;
     }
     if (control >= kCtlSwatch0 && control <= kCtlResetPalette) {
@@ -2292,6 +2297,8 @@ void ConfigPanel::DrawShapesTab(ID2D1DeviceContext* context) {
     DrawToggle(context, kCtlDashedToggle, L"Dashed Stroke", config_.shapeDashed);
     DrawSlider(context, kCtlCornerRadius, L"Rectangle Corner Radius");
     DrawToggle(context, kCtlDoubleArrowToggle, L"Double-Headed Arrows", config_.arrowDoubleHeaded);
+    DrawToggle(context, kCtlSnapToggle, L"Snap Shapes to Endpoints", config_.shapeSnapEnabled);
+    DrawSlider(context, kCtlSnapRadius, L"Snap Radius");
 
     // Live vector preview strip.
     const float s = scale_;
@@ -3045,6 +3052,9 @@ bool ConfigPanel::GetSlider(int control, SliderSpec& out) {
     case kCtlCornerRadius:
         out = SliderSpec{ &config_.rectCornerRadiusDip, 0.0f, 28.0f, 1.0f, kFmtCorner, true };
         return true;
+    case kCtlSnapRadius:
+        out = SliderSpec{ &config_.shapeSnapRadiusDip, 4.0f, 32.0f, 1.0f, kFmtPx, config_.shapeSnapEnabled };
+        return true;
     case kCtlGlowIntensity:
         out = SliderSpec{ &config_.bottomGlowIntensity, 0.0f, 1.5f, 0.01f, kFmtPercent, config_.showBottomGlow };
         return true;
@@ -3059,6 +3069,7 @@ bool* ConfigPanel::GetToggle(int control) {
     case kCtlFillToggle: return &config_.shapeFilled;
     case kCtlDashedToggle: return &config_.shapeDashed;
     case kCtlDoubleArrowToggle: return &config_.arrowDoubleHeaded;
+    case kCtlSnapToggle: return &config_.shapeSnapEnabled;
     case kCtlGlowToggle: return &config_.showBottomGlow;
     case kCtlRememberCanvasToggle: return &config_.rememberCanvasState;
     case kCtlPenPressureToggle: return &config_.penPressureEnabled;

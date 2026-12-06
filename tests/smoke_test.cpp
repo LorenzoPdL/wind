@@ -1519,6 +1519,126 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.ClearDeviceResources();
     }
 
+    Section("StrokeEngine Shape snapping: endpoints, corners, cardinals, Shift, Alt bypass, hover indicator");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(800, 600, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.shapeSnapEnabled = true;
+        cfg.shapeSnapRadiusDip = 12.0f;
+        engine.SetConfig(cfg);
+
+        // 1. Draw base Line from (100, 100) to (300, 100).
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 100.0f), false);
+        REQUIRE(engine.GetStrokeCount() == 1);
+
+        // Hover within 12px of tip (300, 100) -> snap indicator appears at exact tip.
+        engine.UpdateCursor(D2D1::Point2F(306.0f, 104.0f), true);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorPosition().x == 300.0f);
+        CHECK(engine.SnapIndicatorPosition().y == 100.0f);
+
+        // Holding Alt suppresses hover snap indicator.
+        engine.UpdateCursor(D2D1::Point2F(306.0f, 104.0f), true, /*altHeld=*/true);
+        CHECK(!engine.HasSnapIndicator());
+        engine.UpdateCursor(D2D1::Point2F(306.0f, 104.0f), true, /*altHeld=*/false);
+        CHECK(engine.HasSnapIndicator());
+
+        // 2. Second Line starting near (300, 100) and ending near (100, 100) via intermediate point.
+        // First draw (305, 105) -> (200, 220): start snaps to (300, 100), end stays (200, 220).
+        engine.BeginStroke(D2D1::Point2F(305.0f, 105.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(302.0f, 102.0f), false); // self-snap guard: must not snap to own start
+        CHECK(!engine.HasSnapIndicator());
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 220.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 220.0f), false);
+        REQUIRE(engine.GetStrokeCount() == 2);
+        const auto& line2 = engine.GetCompletedStrokes()[1];
+        REQUIRE(line2.points.size() == 2);
+        CHECK(line2.points[0].x == 300.0f);
+        CHECK(line2.points[0].y == 100.0f);
+        CHECK(line2.points[1].x == 200.0f);
+        CHECK(line2.points[1].y == 220.0f);
+
+        // 3. Third Arrow closes the triangle: starts near (200, 220), ends near (100, 100).
+        engine.SetTool(wind::ToolType::Arrow);
+        engine.BeginStroke(D2D1::Point2F(204.0f, 217.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(105.0f, 104.0f), false);
+        CHECK(engine.HasSnapIndicator());
+        CHECK(engine.SnapIndicatorPosition().x == 100.0f);
+        CHECK(engine.SnapIndicatorPosition().y == 100.0f);
+        engine.EndStroke(D2D1::Point2F(105.0f, 104.0f), false);
+        REQUIRE(engine.GetStrokeCount() == 3);
+        const auto& arrow3 = engine.GetCompletedStrokes()[2];
+        CHECK(arrow3.points[0].x == 200.0f);
+        CHECK(arrow3.points[0].y == 220.0f);
+        CHECK(arrow3.points[1].x == 100.0f);
+        CHECK(arrow3.points[1].y == 100.0f);
+
+        // 4. Alt bypasses snapping on start & end.
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(305.0f, 105.0f), false, -1.0f, /*altHeld=*/true);
+        engine.EndStroke(D2D1::Point2F(105.0f, 104.0f), false, -1.0f, /*altHeld=*/true);
+        REQUIRE(engine.GetStrokeCount() == 4);
+        const auto& altLine = engine.GetCompletedStrokes()[3];
+        CHECK(altLine.points[0].x == 305.0f);
+        CHECK(altLine.points[0].y == 105.0f);
+        CHECK(altLine.points[1].x == 105.0f);
+        CHECK(altLine.points[1].y == 104.0f);
+
+        // 5. Shift preserves 15-degree angle constraint instead of pulling off-angle.
+        engine.BeginStroke(D2D1::Point2F(100.0f, 300.0f), false);
+        engine.EndStroke(D2D1::Point2F(205.0f, 223.0f), /*shiftHeld=*/true);
+        REQUIRE(engine.GetStrokeCount() == 5);
+        const auto& shiftLine = engine.GetCompletedStrokes()[4];
+        CHECK(shiftLine.points[1].x != 200.0f || shiftLine.points[1].y != 220.0f);
+
+        // 6. Rectangle normalized corners & Ellipse cardinal anchors.
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(500.0f, 300.0f), false);
+        engine.EndStroke(D2D1::Point2F(400.0f, 200.0f), false); // reverse drag
+        // Top-right corner is (500, 200); snap a Line to it.
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(504.0f, 203.0f), false);
+        engine.EndStroke(D2D1::Point2F(600.0f, 200.0f), false);
+        const auto& rectSnapLine = engine.GetCompletedStrokes().back();
+        CHECK(rectSnapLine.points[0].x == 500.0f);
+        CHECK(rectSnapLine.points[0].y == 200.0f);
+
+        engine.SetTool(wind::ToolType::Ellipse);
+        engine.BeginStroke(D2D1::Point2F(400.0f, 400.0f), false);
+        engine.EndStroke(D2D1::Point2F(500.0f, 500.0f), false); // top cardinal is (450, 400)
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(454.0f, 403.0f), false);
+        engine.EndStroke(D2D1::Point2F(450.0f, 340.0f), false);
+        const auto& ellipseSnapLine = engine.GetCompletedStrokes().back();
+        CHECK(ellipseSnapLine.points[0].x == 450.0f);
+        CHECK(ellipseSnapLine.points[0].y == 400.0f);
+
+        // 7. Freehand Pen stroke is NOT a snap target.
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(700.0f, 500.0f), false);
+        engine.EndStroke(D2D1::Point2F(750.0f, 500.0f), false);
+        engine.SetTool(wind::ToolType::Line);
+        engine.BeginStroke(D2D1::Point2F(703.0f, 502.0f), false);
+        engine.EndStroke(D2D1::Point2F(703.0f, 560.0f), false);
+        const auto& penNoSnap = engine.GetCompletedStrokes().back();
+        CHECK(penNoSnap.points[0].x == 703.0f);
+        CHECK(penNoSnap.points[0].y == 502.0f);
+
+        // 8. Disabling shapeSnapEnabled turns off snapping and hover indicator.
+        cfg.shapeSnapEnabled = false;
+        engine.SetConfig(cfg);
+        engine.UpdateCursor(D2D1::Point2F(302.0f, 102.0f), true);
+        CHECK(!engine.HasSnapIndicator());
+        engine.BeginStroke(D2D1::Point2F(302.0f, 102.0f), false);
+        engine.EndStroke(D2D1::Point2F(350.0f, 150.0f), false);
+        const auto& disabledSnap = engine.GetCompletedStrokes().back();
+        CHECK(disabledSnap.points[0].x == 302.0f);
+        CHECK(disabledSnap.points[0].y == 102.0f);
+    }
+
     Section("FloatingToolbox click + immediate FreezeCanvas draw (IDCompositionSurface + DComp3)");
     {
         canvas.SetTool(wind::ToolType::Pen);

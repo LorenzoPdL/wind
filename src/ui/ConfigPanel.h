@@ -91,7 +91,7 @@ public:
     uint64_t GetPresentCount() const;
 
 private:
-    static constexpr size_t kControlCount = 80;
+    static constexpr size_t kControlCount = 83;
     static constexpr size_t kTabCount = 5;
     static constexpr size_t kHotkeyActionCount = 7;
     static constexpr size_t kHotkeySlotCount = kHotkeyActionCount * 2; // Primary + Secondary per action

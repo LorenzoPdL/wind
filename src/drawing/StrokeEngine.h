@@ -90,12 +90,12 @@ public:
     // lasso loop; a short click picks the topmost stroke. Shift adds to /
     // toggles the selection, or constrains a move to 45-degree steps.
     void BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
-    void AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f);
-    void EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f);
+    void AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
+    void EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
     void CancelActiveStroke();
 
-    // Tracks cursor for Eraser circular ring preview.
-    void UpdateCursor(D2D1_POINT_2F pt, bool insideCanvas);
+    // Tracks cursor for Eraser circular ring and shape snap preview.
+    void UpdateCursor(D2D1_POINT_2F pt, bool insideCanvas, bool altHeld = false);
 
     // When true, the outer eraser ring is rendered on the GPU hardware cursor
     // plane (CursorManager ARGB HCURSOR), so StrokeEngine skips its software
@@ -127,6 +127,9 @@ public:
     // True while any pointer drag is in progress (ink stroke or Lasso drag).
     bool IsDrawing() const noexcept;
     size_t GetStrokeCount() const noexcept;
+    const std::vector<Stroke>& GetCompletedStrokes() const noexcept { return completedStrokes_; }
+    bool HasSnapIndicator() const noexcept { return snapIndicatorVisible_; }
+    D2D1_POINT_2F SnapIndicatorPosition() const noexcept { return snapIndicatorPos_; }
 
     // Lasso selection & stroke clipboard. Offsets are physical pixels; every
     // edit is one undoable history step and is presented through dirty rects
@@ -257,6 +260,11 @@ private:
     void RefreshPreview(bool incrementalHighlighter);
     void RefreshEraserRing();
     float EraserRingRadius() const noexcept;
+    bool FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
+                        const D2D1_POINT_2F* excludePoint = nullptr) const noexcept;
+    D2D1_POINT_2F ResolveActiveShapeEnd(bool* outSnapped = nullptr) const noexcept;
+    void RefreshSnapIndicator();
+    void DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const;
     void RefreshVirtualCursor();
     D2D1_RECT_F VirtualCursorBounds() const noexcept;
     void DrawVirtualCursor(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const;
@@ -301,6 +309,7 @@ private:
     D2D1_POINT_2F startPoint_{};
     D2D1_POINT_2F currentPoint_{};
     bool shiftHeld_ = false;
+    bool altHeld_ = false;
     size_t flushedSegments_ = 0;
     // Freehand capture filter, latched from config_ at BeginStroke().
     float minPointSpacing_ = 1.0f; // physical pixels
@@ -320,9 +329,16 @@ private:
     // Eraser cursor ring.
     D2D1_POINT_2F cursorPos_{};
     bool cursorVisible_ = false;
+    bool hoverAltHeld_ = false;
     bool hardwareEraserRing_ = false;
     D2D1_RECT_F ringBounds_{};
     bool ringValid_ = false;
+
+    // Shape endpoint snap indicator (hover before click, or active endPoint during drag).
+    D2D1_POINT_2F snapIndicatorPos_{};
+    bool snapIndicatorVisible_ = false;
+    D2D1_RECT_F snapIndicatorBounds_{};
+    bool snapIndicatorValid_ = false;
 
     // Lasso selection (ascending completedStrokes_ indices) and its drags.
     std::vector<size_t> selectedIndices_;

@@ -77,6 +77,16 @@ constexpr float kVirtualCursorPad = 2.0f;
 constexpr D2D1_COLOR_F kCursorRimColor{ 0.0f, 0.0f, 0.0f, 0.9f };
 constexpr D2D1_COLOR_F kCursorCoreColor{ 1.0f, 1.0f, 1.0f, 1.0f };
 
+// Shape endpoint snap indicator (DIP, scaled by monitor DPI).
+constexpr float kSnapIndicatorRadiusDip = 5.5f;
+constexpr float kSnapIndicatorRingWidthDip = 2.0f;
+constexpr float kSnapIndicatorHaloWidthDip = 4.0f;
+constexpr float kSnapIndicatorDotDip = 2.0f;
+constexpr float kSnapSelfExcludeEps = 1e-3f;
+constexpr D2D1_COLOR_F kSnapIndicatorHaloColor{ 0.0f, 0.0f, 0.0f, 0.72f };
+constexpr D2D1_COLOR_F kSnapIndicatorRingColor{ 0.157f, 0.612f, 1.0f, 1.0f }; // #289CFF
+constexpr D2D1_COLOR_F kSnapIndicatorDotColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+
 // Lasso selection (DIP, scaled by the monitor DPI).
 constexpr float kSelectClickTravelDip = 6.0f; // drags shorter than this are clicks
 constexpr float kSelectPickRadiusDip = 6.0f;  // click-select tolerance around the cursor
@@ -286,6 +296,50 @@ D2D1_POINT_2F ResolveShapeEnd(ToolType tool, D2D1_POINT_2F start, D2D1_POINT_2F 
     case ToolType::Eraser:
     default:
         return current;
+    }
+}
+
+// Writes the snap anchor points of a completed shape stroke into `out` and
+// returns the count (0 for non-shape or incomplete strokes).
+size_t CollectShapeSnapAnchors(const Stroke& s, std::array<D2D1_POINT_2F, 4>& out) noexcept
+{
+    if (s.points.size() < 2) {
+        return 0;
+    }
+    const D2D1_POINT_2F a = s.points.front();
+    const D2D1_POINT_2F b = s.points.back();
+    switch (s.tool) {
+    case ToolType::Line:
+    case ToolType::Arrow:
+        out[0] = a;
+        out[1] = b;
+        return 2;
+    case ToolType::Rectangle: {
+        const float l = std::min(a.x, b.x);
+        const float r = std::max(a.x, b.x);
+        const float t = std::min(a.y, b.y);
+        const float bt = std::max(a.y, b.y);
+        out[0] = D2D1::Point2F(l, t);
+        out[1] = D2D1::Point2F(r, t);
+        out[2] = D2D1::Point2F(r, bt);
+        out[3] = D2D1::Point2F(l, bt);
+        return 4;
+    }
+    case ToolType::Ellipse: {
+        const float l = std::min(a.x, b.x);
+        const float r = std::max(a.x, b.x);
+        const float t = std::min(a.y, b.y);
+        const float bt = std::max(a.y, b.y);
+        const float cx = (l + r) * 0.5f;
+        const float cy = (t + bt) * 0.5f;
+        out[0] = D2D1::Point2F(cx, t);
+        out[1] = D2D1::Point2F(r, cy);
+        out[2] = D2D1::Point2F(cx, bt);
+        out[3] = D2D1::Point2F(l, cy);
+        return 4;
+    }
+    default:
+        return 0;
     }
 }
 
@@ -1630,6 +1684,7 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     activeStroke_ = Stroke{};
     startPoint_ = currentPoint_ = D2D1::Point2F(0.0f, 0.0f);
     shiftHeld_ = false;
+    altHeld_ = false;
     flushedSegments_ = 0;
 
     completedStrokes_.clear();
@@ -1675,7 +1730,10 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     previewValid_ = false;
 
     cursorVisible_ = false;
+    hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorVisible_ = false;
+    snapIndicatorValid_ = false;
 
     virtualCursorVisible_ = false;
     virtualCursorValid_ = false;
@@ -1726,7 +1784,10 @@ void StrokeEngine::PauseSession()
     previewValid_ = false;
 
     cursorVisible_ = false;
+    hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorVisible_ = false;
+    snapIndicatorValid_ = false;
 
     virtualCursorVisible_ = false;
     virtualCursorValid_ = false;
@@ -1750,6 +1811,7 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     activeStroke_ = Stroke{};
     startPoint_ = currentPoint_ = D2D1::Point2F(0.0f, 0.0f);
     shiftHeld_ = false;
+    altHeld_ = false;
     flushedSegments_ = 0;
 
     selectedIndices_.clear();
@@ -1786,7 +1848,10 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     previewValid_ = false;
 
     cursorVisible_ = false;
+    hoverAltHeld_ = false;
     ringValid_ = false;
+    snapIndicatorVisible_ = false;
+    snapIndicatorValid_ = false;
 
     virtualCursorVisible_ = false;
     virtualCursorValid_ = false;
@@ -1870,6 +1935,7 @@ void StrokeEngine::SetTool(ToolType tool)
     }
     state_.tool = tool;
     RefreshEraserRing();    // removes the ghost ring when leaving the eraser
+    RefreshSnapIndicator();
     RefreshVirtualCursor(); // crosshair <-> eraser dot have different bounds
 }
 
@@ -1907,6 +1973,7 @@ void StrokeEngine::SetConfig(const AppConfig& config)
             AddDirty(ringBounds_);
         }
     }
+    RefreshSnapIndicator();
 }
 
 const AppConfig& StrokeEngine::GetConfig() const noexcept
@@ -1981,7 +2048,11 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
             activeStroke_.pressures.reserve(512);
         }
     }
-    activeStroke_.points.push_back(pt); // the start point is always exact
+    D2D1_POINT_2F effectiveStart = pt;
+    if (IsShapeTool(tool) && !altHeld) {
+        FindSnapTarget(pt, effectiveStart, nullptr);
+    }
+    activeStroke_.points.push_back(effectiveStart); // start point (exact or snapped to shape anchor)
     activeHasPressure_ = usePressure;
     if (usePressure) {
         lastPressure_ = std::clamp(pressure, 0.0f, 1.0f);
@@ -1999,17 +2070,19 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
         emaAlpha_ = 1.0f;
     }
 
-    startPoint_ = pt;
+    startPoint_ = effectiveStart;
     currentPoint_ = pt;
     shiftHeld_ = shiftHeld;
+    altHeld_ = altHeld;
     flushedSegments_ = 0;
     drawing_ = true;
 
     previewValid_ = false;
     RefreshPreview(false);
+    RefreshSnapIndicator();
 }
 
-void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure, bool altHeld)
 {
     if (!IsFinitePoint(pt)) {
         return;
@@ -2031,13 +2104,15 @@ void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressu
     }
 
     const bool modeChanged = ApplyShiftState(shiftHeld);
+    const bool altChanged = altHeld_ != altHeld;
+    altHeld_ = altHeld;
     const bool moved = pt.x != currentPoint_.x || pt.y != currentPoint_.y;
     currentPoint_ = pt;
 
     const ToolType tool = activeStroke_.tool;
     const bool appended = IsFreehandTool(tool) && AppendFilteredPoint(pt, pressure);
 
-    if (modeChanged) {
+    if (modeChanged || (altChanged && IsShapeTool(tool))) {
         RefreshPreview(false);
     } else if (IsStraightLineMode() || IsShapeTool(tool)) {
         if (moved) {
@@ -2047,9 +2122,12 @@ void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressu
         // Highlighter: only the last few points changed. Pen: tail moved.
         RefreshPreview(tool == ToolType::Highlighter);
     }
+    if (IsShapeTool(tool)) {
+        RefreshSnapIndicator();
+    }
 }
 
-void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure, bool altHeld)
 {
     if (selectionDrag_ != SelectionDrag::None) {
         EndSelectionDrag(IsFinitePoint(pt) ? pt : dragCurrent_, shiftHeld);
@@ -2082,6 +2160,7 @@ void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
     }
 
     ApplyShiftState(shiftHeld);
+    altHeld_ = altHeld;
     currentPoint_ = pt;
 
     const ToolType tool = activeStroke_.tool;
@@ -2097,7 +2176,7 @@ void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
     if (IsStraightLineMode()) {
         points = { startPoint_, currentPoint_ };
     } else if (IsShapeTool(tool)) {
-        points = { startPoint_, ResolveShapeEnd(tool, startPoint_, currentPoint_, shiftHeld_) };
+        points = { startPoint_, ResolveActiveShapeEnd() };
     } else {
         if (IsIncrementalInkStroke()) {
             drawnSegments = flushedSegments_;
@@ -2128,6 +2207,7 @@ void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
     activeHasPressure_ = false;
     activeStroke_ = Stroke{};
     shiftHeld_ = false;
+    altHeld_ = false;
     flushedSegments_ = 0;
 
     completedStrokes_.push_back(std::move(committed));
@@ -2137,6 +2217,7 @@ void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
     redoStack_.clear(); // new stroke starts a fresh branch of history
     pendingCommits_.push_back(PendingCommit{ completedStrokes_.size() - 1, drawnSegments });
     SyncHistoryFlags();
+    RefreshSnapIndicator();
 }
 
 void StrokeEngine::CancelActiveStroke()
@@ -2144,14 +2225,16 @@ void StrokeEngine::CancelActiveStroke()
     DiscardActiveStroke();
 }
 
-void StrokeEngine::UpdateCursor(D2D1_POINT_2F pt, bool insideCanvas)
+void StrokeEngine::UpdateCursor(D2D1_POINT_2F pt, bool insideCanvas, bool altHeld)
 {
     if (!IsFinitePoint(pt)) {
         return;
     }
     cursorPos_ = pt;
     cursorVisible_ = insideCanvas;
+    hoverAltHeld_ = altHeld;
     RefreshEraserRing();
+    RefreshSnapIndicator();
 }
 
 void StrokeEngine::SetHardwareEraserRing(bool enabled)
@@ -2235,6 +2318,7 @@ bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
     }
     redoStack_.push_back(std::move(action));
     SyncHistoryFlags();
+    RefreshSnapIndicator();
 
     if (inkTarget != nullptr) {
         // On failure the replay flags stay set and the next flush retries.
@@ -2294,6 +2378,7 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
     }
     undoStack_.push_back(std::move(action));
     SyncHistoryFlags();
+    RefreshSnapIndicator();
 
     if (inkTarget != nullptr) {
         if (needsReplay_) {
@@ -2320,6 +2405,7 @@ bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
     redoStack_.clear();
     pendingCommits_.clear();
     SyncHistoryFlags();
+    RefreshSnapIndicator();
 
     needsReplay_ = true; // replaying an empty history == clearing
     hasReplayRegion_ = false;
@@ -2419,7 +2505,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
         return;
     }
     const bool showRing = state_.tool == ToolType::Eraser && cursorVisible_ && !hardwareEraserRing_;
-    if (!drawing_ && !showRing && !virtualCursorVisible_ && !HasSelectionOverlay()) {
+    if (!drawing_ && !showRing && !snapIndicatorVisible_ && !virtualCursorVisible_ && !HasSelectionOverlay()) {
         return;
     }
 
@@ -2448,8 +2534,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
             const std::array<D2D1_POINT_2F, 2> line{ startPoint_, currentPoint_ };
             DrawStroke(dc, s, line);
         } else if (IsShapeTool(s.tool)) {
-            const std::array<D2D1_POINT_2F, 2> shape{ startPoint_,
-                                                      ResolveShapeEnd(s.tool, startPoint_, currentPoint_, shiftHeld_) };
+            const std::array<D2D1_POINT_2F, 2> shape{ startPoint_, ResolveActiveShapeEnd() };
             DrawStroke(dc, s, shape);
         } else if (s.tool == ToolType::Highlighter) {
             // One unified geometry => uniform translucency, no blotchy joins.
@@ -2488,6 +2573,10 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
             brush->SetColor(kRingInnerColor);
             target->DrawEllipse(ring, brush.Get(), kRingInnerWidth);
         }
+    }
+
+    if (snapIndicatorVisible_) {
+        DrawSnapIndicator(canvasContext, brush.Get());
     }
 
     // Topmost: the software cursor sits above ink, previews and the ring.
@@ -4270,7 +4359,9 @@ void StrokeEngine::DiscardActiveStroke()
     drawing_ = false;
     activeStroke_ = Stroke{};
     shiftHeld_ = false;
+    altHeld_ = false;
     flushedSegments_ = 0;
+    RefreshSnapIndicator();
 }
 
 void StrokeEngine::SyncHistoryFlags() noexcept
@@ -4295,8 +4386,7 @@ bool StrokeEngine::ComputePreviewBounds(D2D1_RECT_F& bounds) const
         return true;
     }
     if (IsShapeTool(s.tool)) {
-        const std::array<D2D1_POINT_2F, 2> shape{ startPoint_,
-                                                  ResolveShapeEnd(s.tool, startPoint_, currentPoint_, shiftHeld_) };
+        const std::array<D2D1_POINT_2F, 2> shape{ startPoint_, ResolveActiveShapeEnd() };
         bounds = StrokeBounds(s.tool, s.width, dpiScale_, shape);
         return true;
     }
@@ -4366,6 +4456,125 @@ void StrokeEngine::RefreshEraserRing()
 float StrokeEngine::EraserRingRadius() const noexcept
 {
     return std::max(GetStrokeWidthPx(ToolType::Eraser, state_.size, dpiScale_, config_) * 0.5f, kRingMinRadius);
+}
+
+bool StrokeEngine::FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
+                                  const D2D1_POINT_2F* excludePoint) const noexcept
+{
+    if (!config_.shapeSnapEnabled || completedStrokes_.empty()) {
+        return false;
+    }
+    const float radius = config_.shapeSnapRadiusDip * SanitizeScale(dpiScale_);
+    const float radiusSq = radius * radius;
+    float bestDistSq = radiusSq + 1.0f;
+    D2D1_POINT_2F best{};
+    bool found = false;
+
+    std::array<D2D1_POINT_2F, 4> anchors{};
+    for (size_t i = completedStrokes_.size(); i > 0; --i) {
+        const Stroke& s = completedStrokes_[i - 1];
+        if (!IsShapeTool(s.tool)) {
+            continue;
+        }
+        const D2D1_RECT_F b = CachedBounds(s, dpiScale_);
+        if (pt.x < b.left - radius || pt.x > b.right + radius ||
+            pt.y < b.top - radius || pt.y > b.bottom + radius) {
+            continue;
+        }
+        const size_t count = CollectShapeSnapAnchors(s, anchors);
+        for (size_t k = 0; k < count; ++k) {
+            const D2D1_POINT_2F anchor = anchors[k];
+            if (excludePoint != nullptr &&
+                std::fabs(anchor.x - excludePoint->x) < kSnapSelfExcludeEps &&
+                std::fabs(anchor.y - excludePoint->y) < kSnapSelfExcludeEps) {
+                continue;
+            }
+            const float dx = anchor.x - pt.x;
+            const float dy = anchor.y - pt.y;
+            const float distSq = dx * dx + dy * dy;
+            if (distSq <= radiusSq && distSq < bestDistSq) {
+                bestDistSq = distSq;
+                best = anchor;
+                found = true;
+            }
+        }
+    }
+
+    if (found) {
+        outTarget = best;
+    }
+    return found;
+}
+
+D2D1_POINT_2F StrokeEngine::ResolveActiveShapeEnd(bool* outSnapped) const noexcept
+{
+    if (outSnapped != nullptr) {
+        *outSnapped = false;
+    }
+    if (!shiftHeld_ && !altHeld_) {
+        D2D1_POINT_2F target{};
+        if (FindSnapTarget(currentPoint_, target, &startPoint_)) {
+            if (outSnapped != nullptr) {
+                *outSnapped = true;
+            }
+            return target;
+        }
+    }
+    return ResolveShapeEnd(activeStroke_.tool, startPoint_, currentPoint_, shiftHeld_);
+}
+
+void StrokeEngine::RefreshSnapIndicator()
+{
+    bool show = false;
+    D2D1_POINT_2F pos{};
+    if (drawing_) {
+        if (IsShapeTool(activeStroke_.tool)) {
+            bool snapped = false;
+            const D2D1_POINT_2F resolved = ResolveActiveShapeEnd(&snapped);
+            if (snapped) {
+                show = true;
+                pos = resolved;
+            }
+        }
+    } else if (cursorVisible_ && IsShapeTool(state_.tool) && !hoverAltHeld_) {
+        if (FindSnapTarget(cursorPos_, pos, nullptr)) {
+            show = true;
+        }
+    }
+
+    D2D1_RECT_F next{};
+    if (show) {
+        const float s = SanitizeScale(dpiScale_);
+        const float r = (kSnapIndicatorRadiusDip + kSnapIndicatorHaloWidthDip * 0.5f) * s + kDirtyExtraPad;
+        next = D2D1::RectF(pos.x - r, pos.y - r, pos.x + r, pos.y + r);
+        if (snapIndicatorValid_ && snapIndicatorVisible_ && RectEquals(next, snapIndicatorBounds_)) {
+            snapIndicatorPos_ = pos;
+            return;
+        }
+    }
+    if (snapIndicatorValid_) {
+        AddDirty(snapIndicatorBounds_);
+    }
+    if (show) {
+        AddDirty(next);
+    }
+    snapIndicatorPos_ = pos;
+    snapIndicatorVisible_ = show;
+    snapIndicatorBounds_ = next;
+    snapIndicatorValid_ = show;
+}
+
+void StrokeEngine::DrawSnapIndicator(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const
+{
+    const float s = SanitizeScale(dpiScale_);
+    const D2D1_ELLIPSE ring = D2D1::Ellipse(snapIndicatorPos_, kSnapIndicatorRadiusDip * s, kSnapIndicatorRadiusDip * s);
+    brush->SetColor(kSnapIndicatorHaloColor);
+    context->DrawEllipse(ring, brush, kSnapIndicatorHaloWidthDip * s);
+    brush->SetColor(kSnapIndicatorRingColor);
+    context->DrawEllipse(ring, brush, kSnapIndicatorRingWidthDip * s);
+    const float dotR = kSnapIndicatorDotDip * s;
+    brush->SetColor(kSnapIndicatorDotColor);
+    context->FillEllipse(D2D1::Ellipse(snapIndicatorPos_, dotR, dotR), brush);
 }
 
 D2D1_RECT_F StrokeEngine::VirtualCursorBounds() const noexcept

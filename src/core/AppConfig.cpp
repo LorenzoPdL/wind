@@ -386,6 +386,10 @@ bool LoadConfig(AppConfig& outConfig, const std::wstring& path) {
             ParseFloat(val, cfg.rectCornerRadiusDip);
         } else if (key == "arrow_double_headed") {
             ParseBool(val, cfg.arrowDoubleHeaded);
+        } else if (key == "shape_snap_enabled") {
+            ParseBool(val, cfg.shapeSnapEnabled);
+        } else if (key == "shape_snap_radius") {
+            ParseFloat(val, cfg.shapeSnapRadiusDip);
         } else if (key == "hotkey_toggle_freeze") {
             ParseBinding(val, cfg.hotkeyToggleFreeze.primary);
         } else if (key == "hotkey_toggle_freeze_2") {
@@ -472,6 +476,8 @@ bool SaveConfig(const AppConfig& config, const std::wstring& path) {
     out << "shape_dashed=" << (clean.shapeDashed ? "1" : "0") << "\n";
     out << "rect_corner_radius=" << FormatFloat(clean.rectCornerRadiusDip) << "\n";
     out << "arrow_double_headed=" << (clean.arrowDoubleHeaded ? "1" : "0") << "\n";
+    out << "shape_snap_enabled=" << (clean.shapeSnapEnabled ? "1" : "0") << "\n";
+    out << "shape_snap_radius=" << FormatFloat(clean.shapeSnapRadiusDip) << "\n";
     out << "hotkey_toggle_freeze=" << SerializeBinding(clean.hotkeyToggleFreeze.primary) << "\n";
     out << "hotkey_toggle_freeze_2=" << SerializeBinding(clean.hotkeyToggleFreeze.secondary) << "\n";
     out << "hotkey_radial_menu=" << SerializeBinding(clean.hotkeyRadialMenu.primary) << "\n";
