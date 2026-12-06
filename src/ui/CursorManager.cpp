@@ -124,6 +124,16 @@ HCURSOR CursorManager::Move() {
     return cached ? cached : Arrow();
 }
 
+HCURSOR CursorManager::SizeNWSE() {
+    static const HCURSOR cached = LoadCursorW(nullptr, IDC_SIZENWSE);
+    return cached ? cached : Arrow();
+}
+
+HCURSOR CursorManager::SizeNESW() {
+    static const HCURSOR cached = LoadCursorW(nullptr, IDC_SIZENESW);
+    return cached ? cached : Arrow();
+}
+
 HCURSOR CursorManager::Cross() {
     static const HCURSOR cached = LoadCursorW(nullptr, IDC_CROSS);
     return cached ? cached : Arrow();

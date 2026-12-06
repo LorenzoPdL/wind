@@ -1272,13 +1272,31 @@ HCURSOR FreezeCanvas::GetToolCursor() const {
         return cursorManager_.GetEraserCursor();
     }
     if (tool == ToolType::Lasso) {
-        // Resolved live from the cursor position, so crossing the selection box
-        // edge or changing the selection updates it on the next WM_SETCURSOR.
-        const bool overSelection =
-            strokeEngine_.IsDraggingSelection() ||
-            (!strokeEngine_.IsSelecting() &&
-             strokeEngine_.IsPointInSelection(ScreenToCanvas(CurrentPointerScreenPos())));
-        return overSelection ? CursorManager::Move() : CursorManager::Cross();
+        // Resolved live from the cursor position, so crossing a corner handle,
+        // the selection box edge, or changing the selection updates it on the
+        // next WM_SETCURSOR (and flipping past an anchor swaps the diagonal).
+        const auto scaleCursor = [](SelectionHandle handle) {
+            return (handle == SelectionHandle::TopLeft || handle == SelectionHandle::BottomRight)
+                       ? CursorManager::SizeNWSE()
+                       : CursorManager::SizeNESW();
+        };
+        if (strokeEngine_.IsScalingSelection()) {
+            return scaleCursor(strokeEngine_.ActiveScaleHandle());
+        }
+        if (strokeEngine_.IsDraggingSelection()) {
+            return CursorManager::Move();
+        }
+        if (!strokeEngine_.IsSelecting()) {
+            const D2D1_POINT_2F pt = ScreenToCanvas(CurrentPointerScreenPos());
+            const SelectionHandle handle = strokeEngine_.HitTestSelectionHandle(pt);
+            if (handle != SelectionHandle::None) {
+                return scaleCursor(handle);
+            }
+            if (strokeEngine_.IsPointInSelection(pt)) {
+                return CursorManager::Move();
+            }
+        }
+        return CursorManager::Cross();
     }
     return CursorManager::NativePen();
 }
@@ -2753,13 +2771,13 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (active_) {
             if (strokeEngine_.IsDrawing()) {
-                if (GetCapture() == hwnd_) {
-                    EnforceCanvasCursor();
-                }
                 lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                 static_cast<float>(GET_Y_LPARAM(lParam)));
                 const bool shiftHeld = (wParam & MK_SHIFT) != 0;
                 strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld);
+                if (GetCapture() == hwnd_) {
+                    EnforceCanvasCursor();
+                }
             } else {
                 D2D1_POINT_2F pt = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                  static_cast<float>(GET_Y_LPARAM(lParam)));

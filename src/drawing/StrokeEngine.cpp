@@ -113,6 +113,11 @@ constexpr float kSelectionAuraAlpha = 0.48f;
 constexpr float kPreSelectAuraOutlineDip = 2.75f;
 constexpr float kPreSelectAuraAlpha = 0.34f;
 constexpr float kSelectionAuraPadDip = 5.0f; // >= kSelectionAuraOutlineDip + AA margin
+constexpr float kSelectionHandleOuterDip = 11.0f;
+constexpr float kSelectionHandleInnerDip = 8.0f;
+constexpr float kScaleMinExtentDip = 4.0f;
+constexpr float kScaleMinGeomSpan = 0.5f;
+constexpr float kScaleMaxFactor = 1e5f;
 // A dragged group larger than this (strokes far off the canvas) is drawn
 // directly each frame instead of through a cached bitmap of that size.
 constexpr float kDragCacheMaxCanvasAreas = 2.0f;
@@ -730,10 +735,10 @@ void DrawEllipseShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D
 
 // Renders one complete stroke (any tool) using ONLY the stroke's own stored
 // style, so replayed strokes never pick up later AppConfig changes. `pts`
-// overrides s.points (live previews pass the resolved two-point shape).
+// overrides s.points (live shape / straight-line / scaled previews pass custom points).
 // `opaqueMask` + `extraRadius` render an expanded white silhouette for outlines.
 void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts, bool opaqueMask = false,
-                float extraRadius = 0.0f)
+                float extraRadius = 0.0f, bool allowPressure = false)
 {
     if (pts.empty()) {
         return;
@@ -760,7 +765,7 @@ void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts, bool opaq
     case ToolType::Highlighter:
     case ToolType::Eraser:
         DrawFreehand(dc, s.width, s.smoothed, pts,
-                     (pts.data() == s.points.data() && pts.size() == s.points.size())
+                     (allowPressure && !s.pressures.empty() && s.pressures.size() == pts.size())
                          ? PressureSpan(s.pressures)
                          : PressureSpan{},
                      extraRadius);
@@ -784,7 +789,7 @@ void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts, bool opaq
 
 void DrawStroke(const DrawContext& dc, const Stroke& s, bool opaqueMask = false, float extraRadius = 0.0f)
 {
-    DrawStroke(dc, s, s.points, opaqueMask, extraRadius);
+    DrawStroke(dc, s, s.points, opaqueMask, extraRadius, /*allowPressure=*/true);
 }
 
 // Composites a crisp, uniform-opacity alpha outline from an expanded stroke
@@ -1388,6 +1393,24 @@ D2D1_RECT_F OffsetRect(const D2D1_RECT_F& r, float dx, float dy) noexcept
     return D2D1::RectF(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
 }
 
+D2D1_POINT_2F ScalePoint(D2D1_POINT_2F p, D2D1_POINT_2F anchor, float sx, float sy) noexcept
+{
+    return D2D1::Point2F(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy);
+}
+
+void ScaleStrokePoints(PointSpan src, D2D1_POINT_2F anchor, float sx, float sy, std::vector<D2D1_POINT_2F>& dst)
+{
+    dst.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst[i] = ScalePoint(src[i], anchor, sx, sy);
+    }
+}
+
+float ClampSignedExtent(float desired, float minExtent) noexcept
+{
+    return (desired < 0.0f) ? std::min(desired, -minExtent) : std::max(desired, minExtent);
+}
+
 void TranslateStroke(Stroke& s, float dx, float dy, float dpiScale) noexcept
 {
     for (D2D1_POINT_2F& p : s.points) {
@@ -1399,9 +1422,9 @@ void TranslateStroke(Stroke& s, float dx, float dy, float dpiScale) noexcept
 
 // Exact tight bounds of a stroke plus its `extraRadius` outline (no dirty-rect
 // padding), so the dashed selection box hugs the rendered aura outline directly.
-D2D1_RECT_F TightStrokeBounds(const Stroke& s, float dpiScale, float extraRadius)
+D2D1_RECT_F TightStrokeBounds(const Stroke& s, PointSpan pts, float dpiScale, float extraRadius)
 {
-    if (s.points.empty()) {
+    if (pts.empty()) {
         return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     }
     bool any = false;
@@ -1411,7 +1434,6 @@ D2D1_RECT_F TightStrokeBounds(const Stroke& s, float dpiScale, float extraRadius
         r = any ? UnionRect(r, d) : d;
         any = true;
     };
-    const auto& pts = s.points;
 
     switch (s.tool) {
     case ToolType::Pen:
@@ -1512,8 +1534,14 @@ D2D1_RECT_F TightStrokeBounds(const Stroke& s, float dpiScale, float extraRadius
         return Inflate(box, s.width * 0.5f + extraRadius);
     }
     default:
-        return Inflate(CachedBounds(s, dpiScale), extraRadius);
+        return Inflate(StrokeBounds(s.tool, EffectiveMaxWidth(s.width, !s.pressures.empty()), dpiScale, pts),
+                       extraRadius);
     }
+}
+
+D2D1_RECT_F TightStrokeBounds(const Stroke& s, float dpiScale, float extraRadius)
+{
+    return TightStrokeBounds(s, s.points, dpiScale, extraRadius);
 }
 
 // Eraser strokes replace ink with transparent pixels: PRIMITIVE_BLEND_COPY with
@@ -1602,9 +1630,20 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
 
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
+    scaleHandle_ = SelectionHandle::None;
+    scaleStartGeomBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleAnchor_ = D2D1::Point2F(0.0f, 0.0f);
+    scaleSx_ = 1.0f;
+    scaleSy_ = 1.0f;
+    scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     selectionHidden_ = false;
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
+    scaleOverlayShown_ = false;
+    overlayScaleHandle_ = SelectionHandle::None;
+    overlayScaleSx_ = 1.0f;
+    overlayScaleSy_ = 1.0f;
     lassoOverlayValid_ = false;
     lassoPoints_.clear();
     lassoRun_.clear();
@@ -1636,8 +1675,19 @@ void StrokeEngine::PauseSession()
     // The stroke clipboard survives, so copy / paste works across freezes.
     DiscardActiveStroke();
     selectedIndices_.clear();
+    scaleHandle_ = SelectionHandle::None;
+    scaleStartGeomBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleAnchor_ = D2D1::Point2F(0.0f, 0.0f);
+    scaleSx_ = 1.0f;
+    scaleSy_ = 1.0f;
+    scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
+    scaleOverlayShown_ = false;
+    overlayScaleHandle_ = SelectionHandle::None;
+    overlayScaleSx_ = 1.0f;
+    overlayScaleSy_ = 1.0f;
     lassoOverlayValid_ = false;
     ReleaseDragGroupCache();
     ReleaseSelectionAuraCache();
@@ -1683,9 +1733,20 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
 
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
+    scaleHandle_ = SelectionHandle::None;
+    scaleStartGeomBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaleAnchor_ = D2D1::Point2F(0.0f, 0.0f);
+    scaleSx_ = 1.0f;
+    scaleSy_ = 1.0f;
+    scaledVisualBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    scaledStrokeBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     selectionHidden_ = false;
     boxOverlayValid_ = false;
     groupOverlayShown_ = false;
+    scaleOverlayShown_ = false;
+    overlayScaleHandle_ = SelectionHandle::None;
+    overlayScaleSx_ = 1.0f;
+    overlayScaleSy_ = 1.0f;
     lassoOverlayValid_ = false;
     lassoPoints_.clear();
     lassoRun_.clear();
@@ -2137,6 +2198,9 @@ bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
     case HistoryAction::Kind::MoveStrokes:
         TranslateStrokes(action.indices, -action.dx, -action.dy, true);
         break;
+    case HistoryAction::Kind::ScaleStrokes:
+        ApplyTransformedStrokes(action.transformed, false);
+        break;
     }
     redoStack_.push_back(std::move(action));
     SyncHistoryFlags();
@@ -2190,6 +2254,9 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
         break;
     case HistoryAction::Kind::MoveStrokes:
         TranslateStrokes(action.indices, action.dx, action.dy, true);
+        break;
+    case HistoryAction::Kind::ScaleStrokes:
+        ApplyTransformedStrokes(action.transformed, true);
         break;
     }
     undoStack_.push_back(std::move(action));
@@ -2454,6 +2521,49 @@ bool StrokeEngine::IsPointInSelection(D2D1_POINT_2F pt) const noexcept
     return !selectedIndices_.empty() && IsFinitePoint(pt) && PointInRect(pt, SelectionBox());
 }
 
+SelectionHandle StrokeEngine::HitTestSelectionHandle(D2D1_POINT_2F pt) const noexcept
+{
+    if (selectedIndices_.empty() || !IsFinitePoint(pt)) {
+        return SelectionHandle::None;
+    }
+    const D2D1_RECT_F box = SelectionBox();
+    const float boxW = std::max(0.0f, box.right - box.left);
+    const float boxH = std::max(0.0f, box.bottom - box.top);
+    const float outer = kSelectionHandleOuterDip * dpiScale_;
+    const float inner = std::min(kSelectionHandleInnerDip * dpiScale_, std::min(boxW, boxH) * 0.25f);
+
+    struct Corner {
+        SelectionHandle handle;
+        float cx;
+        float cy;
+        float inX;
+        float inY;
+    };
+    const std::array<Corner, 4> corners{{
+        { SelectionHandle::TopLeft, box.left, box.top, 1.0f, 1.0f },
+        { SelectionHandle::TopRight, box.right, box.top, -1.0f, 1.0f },
+        { SelectionHandle::BottomRight, box.right, box.bottom, -1.0f, -1.0f },
+        { SelectionHandle::BottomLeft, box.left, box.bottom, 1.0f, -1.0f },
+    }};
+
+    SelectionHandle best = SelectionHandle::None;
+    float bestDistSq = 0.0f;
+    for (const Corner& c : corners) {
+        const float dx = pt.x - c.cx;
+        const float dy = pt.y - c.cy;
+        const float ix = dx * c.inX;
+        const float iy = dy * c.inY;
+        if (ix >= -outer && ix <= inner && iy >= -outer && iy <= inner) {
+            const float distSq = dx * dx + dy * dy;
+            if (best == SelectionHandle::None || distSq < bestDistSq) {
+                best = c.handle;
+                bestDistSq = distSq;
+            }
+        }
+    }
+    return best;
+}
+
 bool StrokeEngine::IsSelecting() const noexcept
 {
     return selectionDrag_ != SelectionDrag::None;
@@ -2462,6 +2572,40 @@ bool StrokeEngine::IsSelecting() const noexcept
 bool StrokeEngine::IsDraggingSelection() const noexcept
 {
     return selectionDrag_ == SelectionDrag::Move || selectionDrag_ == SelectionDrag::Clone;
+}
+
+bool StrokeEngine::IsScalingSelection() const noexcept
+{
+    return selectionDrag_ == SelectionDrag::Scale;
+}
+
+SelectionHandle StrokeEngine::ActiveScaleHandle() const noexcept
+{
+    if (selectionDrag_ != SelectionDrag::Scale || scaleHandle_ == SelectionHandle::None) {
+        return SelectionHandle::None;
+    }
+    bool isRight = (scaleHandle_ == SelectionHandle::TopRight || scaleHandle_ == SelectionHandle::BottomRight);
+    bool isBottom = (scaleHandle_ == SelectionHandle::BottomLeft || scaleHandle_ == SelectionHandle::BottomRight);
+    if (ShowsScaledGroup()) {
+        if (scaleSx_ < 0.0f) {
+            isRight = !isRight;
+        }
+        if (scaleSy_ < 0.0f) {
+            isBottom = !isBottom;
+        }
+    }
+    if (isRight) {
+        return isBottom ? SelectionHandle::BottomRight : SelectionHandle::TopRight;
+    }
+    return isBottom ? SelectionHandle::BottomLeft : SelectionHandle::TopLeft;
+}
+
+D2D1_RECT_F StrokeEngine::GetSelectionBox() const noexcept
+{
+    if (selectedIndices_.empty()) {
+        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return CurrentSelectionBox();
 }
 
 bool StrokeEngine::SelectAll()
@@ -2622,7 +2766,30 @@ void StrokeEngine::BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool alt
     dragCurrent_ = pt;
     dragTravel_ = 0.0f;
     dragShift_ = shiftHeld;
-    if (IsPointInSelection(pt)) {
+    if (const SelectionHandle handle = HitTestSelectionHandle(pt); handle != SelectionHandle::None) {
+        selectionDrag_ = SelectionDrag::Scale;
+        scaleHandle_ = handle;
+        scaleStartGeomBounds_ = ComputeSelectionGeomBounds();
+        switch (handle) {
+        case SelectionHandle::TopLeft:
+            scaleAnchor_ = D2D1::Point2F(scaleStartGeomBounds_.right, scaleStartGeomBounds_.bottom);
+            break;
+        case SelectionHandle::TopRight:
+            scaleAnchor_ = D2D1::Point2F(scaleStartGeomBounds_.left, scaleStartGeomBounds_.bottom);
+            break;
+        case SelectionHandle::BottomRight:
+            scaleAnchor_ = D2D1::Point2F(scaleStartGeomBounds_.left, scaleStartGeomBounds_.top);
+            break;
+        case SelectionHandle::BottomLeft:
+        default:
+            scaleAnchor_ = D2D1::Point2F(scaleStartGeomBounds_.right, scaleStartGeomBounds_.top);
+            break;
+        }
+        scaleSx_ = 1.0f;
+        scaleSy_ = 1.0f;
+        scaledVisualBounds_ = selectionVisualBounds_;
+        scaledStrokeBounds_ = selectionBounds_;
+    } else if (IsPointInSelection(pt)) {
         selectionDrag_ = altHeld ? SelectionDrag::Clone : SelectionDrag::Move;
     } else {
         selectionDrag_ = SelectionDrag::Lasso;
@@ -2647,6 +2814,14 @@ void StrokeEngine::UpdateSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
             lassoPreSelectDirty_ = true;
         }
         RefreshSelectionOverlay(moved ? &changed : nullptr);
+        return;
+    }
+    if (selectionDrag_ == SelectionDrag::Scale) {
+        if (DragEngaged()) {
+            SetSelectionHidden(true);
+            UpdateScaleTransform();
+        }
+        RefreshSelectionOverlay();
         return;
     }
     if (selectionDrag_ == SelectionDrag::Move && DragEngaged()) {
@@ -2695,7 +2870,14 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
     const bool engaged = DragEngaged();
     const D2D1_POINT_2F offset = DragOffset();
     const bool moved = offset.x != 0.0f || offset.y != 0.0f;
+    const D2D1_POINT_2F anchor = scaleAnchor_;
+    const float sx = scaleSx_;
+    const float sy = scaleSy_;
+    const bool scaled = engaged && (std::fabs(sx - 1.0f) > 1e-5f || std::fabs(sy - 1.0f) > 1e-5f);
     selectionDrag_ = SelectionDrag::None;
+    scaleHandle_ = SelectionHandle::None;
+    scaleSx_ = 1.0f;
+    scaleSy_ = 1.0f;
 
     switch (drag) {
     case SelectionDrag::Lasso:
@@ -2749,6 +2931,37 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
             AppendStrokes(CopySelectedStrokes(), offset.x, offset.y);
         }
         break;
+    case SelectionDrag::Scale:
+        if (!engaged || !scaled) {
+            SetSelectionHidden(false);
+        } else {
+            // The old bounds were queued for replay when hiding the selection.
+            selectionHidden_ = false;
+            HistoryAction action;
+            action.kind = HistoryAction::Kind::ScaleStrokes;
+            action.transformed.reserve(selectedIndices_.size());
+            for (const size_t idx : selectedIndices_) {
+                if (idx >= completedStrokes_.size()) {
+                    continue;
+                }
+                Stroke& stroke = completedStrokes_[idx];
+                TransformedStroke entry;
+                entry.index = idx;
+                entry.beforePoints = stroke.points;
+                for (D2D1_POINT_2F& p : stroke.points) {
+                    p = ScalePoint(p, anchor, sx, sy);
+                }
+                stroke.bounds = ComputeStrokeBounds(stroke, dpiScale_);
+                RequestRegionReplay(stroke.bounds);
+                entry.afterPoints = stroke.points;
+                action.transformed.push_back(std::move(entry));
+            }
+            if (!action.transformed.empty()) {
+                PushHistory(std::move(action));
+            }
+            SetSelection(selectedIndices_);
+        }
+        break;
     case SelectionDrag::None:
     default:
         break;
@@ -2773,6 +2986,9 @@ void StrokeEngine::CancelSelectionDrag()
         AddDirty(preSelectAuraRect_);
     }
     selectionDrag_ = SelectionDrag::None;
+    scaleHandle_ = SelectionHandle::None;
+    scaleSx_ = 1.0f;
+    scaleSy_ = 1.0f;
     lassoPoints_.clear();
     lassoRun_.clear();
     ReleaseDragGroupCache();
@@ -2903,10 +3119,135 @@ D2D1_RECT_F StrokeEngine::SelectionBox() const noexcept
     return Inflate(selectionVisualBounds_, 0.5f * kSelectionBorderDip * dpiScale_);
 }
 
+D2D1_RECT_F StrokeEngine::CurrentSelectionBox() const noexcept
+{
+    if (ShowsScaledGroup()) {
+        return Inflate(scaledVisualBounds_, 0.5f * kSelectionBorderDip * dpiScale_);
+    }
+    const D2D1_POINT_2F offset = DragOffset();
+    return OffsetRect(SelectionBox(), offset.x, offset.y);
+}
+
+D2D1_RECT_F StrokeEngine::ComputeSelectionGeomBounds() const noexcept
+{
+    bool any = false;
+    D2D1_RECT_F r{};
+    for (const size_t idx : selectedIndices_) {
+        if (idx >= completedStrokes_.size()) {
+            continue;
+        }
+        for (const D2D1_POINT_2F& p : completedStrokes_[idx].points) {
+            if (!any) {
+                r = D2D1::RectF(p.x, p.y, p.x, p.y);
+                any = true;
+            } else {
+                r.left = std::min(r.left, p.x);
+                r.top = std::min(r.top, p.y);
+                r.right = std::max(r.right, p.x);
+                r.bottom = std::max(r.bottom, p.y);
+            }
+        }
+    }
+    return r;
+}
+
+void StrokeEngine::UpdateScaleTransform()
+{
+    if (selectionDrag_ != SelectionDrag::Scale || scaleHandle_ == SelectionHandle::None || selectedIndices_.empty()) {
+        return;
+    }
+
+    float dirX = 1.0f;
+    float dirY = 1.0f;
+    switch (scaleHandle_) {
+    case SelectionHandle::TopLeft:
+        dirX = -1.0f;
+        dirY = -1.0f;
+        break;
+    case SelectionHandle::TopRight:
+        dirX = 1.0f;
+        dirY = -1.0f;
+        break;
+    case SelectionHandle::BottomRight:
+        dirX = 1.0f;
+        dirY = 1.0f;
+        break;
+    case SelectionHandle::BottomLeft:
+        dirX = -1.0f;
+        dirY = 1.0f;
+        break;
+    case SelectionHandle::None:
+    default:
+        break;
+    }
+
+    const float geomW = std::max(0.0f, scaleStartGeomBounds_.right - scaleStartGeomBounds_.left);
+    const float geomH = std::max(0.0f, scaleStartGeomBounds_.bottom - scaleStartGeomBounds_.top);
+    const bool hasX = geomW >= kScaleMinGeomSpan;
+    const bool hasY = geomH >= kScaleMinGeomSpan;
+
+    const float desiredX = geomW + (dragCurrent_.x - dragStart_.x) * dirX;
+    const float desiredY = geomH + (dragCurrent_.y - dragStart_.y) * dirY;
+    const float minExtent = kScaleMinExtentDip * dpiScale_;
+
+    float sx = 1.0f;
+    float sy = 1.0f;
+    if (!hasX && !hasY) {
+        sx = 1.0f;
+        sy = 1.0f;
+    } else if (dragShift_) {
+        // Project onto the original diagonal so near-flat strokes scale smoothly
+        // without blowup and pure horizontal/vertical lines never divide by zero.
+        const float diagSq = geomW * geomW + geomH * geomH;
+        const float maxSpan = std::max(geomW, geomH);
+        const float minU = std::min(1.0f, minExtent / maxSpan);
+        float u = (diagSq > 0.0f) ? ((std::fabs(desiredX) * geomW + std::fabs(desiredY) * geomH) / diagSq) : 1.0f;
+        u = std::clamp(u, minU, kScaleMaxFactor);
+        sx = hasX ? ((desiredX < 0.0f) ? -u : u) : 1.0f;
+        sy = hasY ? ((desiredY < 0.0f) ? -u : u) : 1.0f;
+    } else {
+        if (hasX) {
+            const float minX = std::min(geomW, minExtent);
+            sx = std::clamp(ClampSignedExtent(desiredX, minX) / geomW, -kScaleMaxFactor, kScaleMaxFactor);
+        }
+        if (hasY) {
+            const float minY = std::min(geomH, minExtent);
+            sy = std::clamp(ClampSignedExtent(desiredY, minY) / geomH, -kScaleMaxFactor, kScaleMaxFactor);
+        }
+    }
+    scaleSx_ = std::isfinite(sx) ? sx : 1.0f;
+    scaleSy_ = std::isfinite(sy) ? sy : 1.0f;
+
+    const float auraRadius = kSelectionAuraOutlineDip * dpiScale_;
+    bool any = false;
+    D2D1_RECT_F visBounds{};
+    D2D1_RECT_F strokeBounds{};
+    for (const size_t idx : selectedIndices_) {
+        if (idx >= completedStrokes_.size()) {
+            continue;
+        }
+        const Stroke& stroke = completedStrokes_[idx];
+        ScaleStrokePoints(stroke.points, scaleAnchor_, scaleSx_, scaleSy_, scaleScratchPts_);
+        const D2D1_RECT_F vb = TightStrokeBounds(stroke, scaleScratchPts_, dpiScale_, auraRadius);
+        const D2D1_RECT_F sb = StrokeBounds(
+            stroke.tool, EffectiveMaxWidth(stroke.width, !stroke.pressures.empty()), dpiScale_, scaleScratchPts_);
+        visBounds = any ? UnionRect(visBounds, vb) : vb;
+        strokeBounds = any ? UnionRect(strokeBounds, sb) : sb;
+        any = true;
+    }
+    scaledVisualBounds_ = visBounds;
+    scaledStrokeBounds_ = strokeBounds;
+}
+
 bool StrokeEngine::ShowsDraggedGroup() const noexcept
 {
     return (selectionDrag_ == SelectionDrag::Move && selectionHidden_) ||
            (selectionDrag_ == SelectionDrag::Clone && DragEngaged());
+}
+
+bool StrokeEngine::ShowsScaledGroup() const noexcept
+{
+    return selectionDrag_ == SelectionDrag::Scale && selectionHidden_;
 }
 
 bool StrokeEngine::ShowsLassoLoop() const noexcept
@@ -2914,15 +3255,21 @@ bool StrokeEngine::ShowsLassoLoop() const noexcept
     return selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2;
 }
 
-// Bounds of the selection box (with the dragged group and per-stroke aura) as
+// Bounds of the selection box (with the dragged or scaled group and per-stroke aura) as
 // DrawSelectionOverlay() paints it right now.
 bool StrokeEngine::ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const
 {
     if (selectedIndices_.empty()) {
         return false;
     }
-    const D2D1_POINT_2F offset = DragOffset();
     const float boxReach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
+    if (ShowsScaledGroup()) {
+        const D2D1_RECT_F boxBounds = Inflate(CurrentSelectionBox(), boxReach);
+        const D2D1_RECT_F strokeBounds = Inflate(scaledStrokeBounds_, kDirtyExtraPad);
+        bounds = UnionRect(boxBounds, strokeBounds);
+        return true;
+    }
+    const D2D1_POINT_2F offset = DragOffset();
     const D2D1_RECT_F boxBounds = Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), boxReach);
     const D2D1_RECT_F auraBounds =
         Inflate(OffsetRect(selectionBounds_, offset.x, offset.y), kSelectionAuraPadDip * dpiScale_ + kDirtyExtraPad);
@@ -2950,7 +3297,11 @@ void StrokeEngine::RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange)
     D2D1_RECT_F box{};
     const bool showBox = ComputeSelectionBoxOverlayBounds(box);
     const bool showGroup = ShowsDraggedGroup();
-    if (showBox != boxOverlayValid_ || showGroup != groupOverlayShown_ ||
+    const bool showScale = ShowsScaledGroup();
+    const SelectionHandle activeHandle = ActiveScaleHandle();
+    if (showBox != boxOverlayValid_ || showGroup != groupOverlayShown_ || showScale != scaleOverlayShown_ ||
+        activeHandle != overlayScaleHandle_ ||
+        (showScale && (scaleSx_ != overlayScaleSx_ || scaleSy_ != overlayScaleSy_)) ||
         (showBox && !RectEquals(box, boxOverlayBounds_))) {
         if (boxOverlayValid_) {
             AddDirty(boxOverlayBounds_);
@@ -2962,6 +3313,10 @@ void StrokeEngine::RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange)
     boxOverlayBounds_ = box;
     boxOverlayValid_ = showBox;
     groupOverlayShown_ = showGroup;
+    scaleOverlayShown_ = showScale;
+    overlayScaleHandle_ = activeHandle;
+    overlayScaleSx_ = scaleSx_;
+    overlayScaleSy_ = scaleSy_;
 
     const bool showLasso = ShowsLassoLoop();
     const D2D1_RECT_F lasso = Inflate(lassoBounds_, LassoOverlayPad());
@@ -3331,11 +3686,29 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
             }
         }
         context->SetTransform(previous);
+    } else if (ShowsScaledGroup()) {
+        // Live vector preview keeps constant stroke widths (never bitmap-stretched).
+        const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                        [this](size_t i) { return completedStrokes_[i].dashed; });
+        DrawContext dc;
+        dc.factory = factory;
+        dc.target = context;
+        dc.brush = brush;
+        dc.style = roundStyle;
+        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+        dc.dpiScale = s;
+        for (const size_t i : selectedIndices_) {
+            const Stroke& stroke = completedStrokes_[i];
+            ScaleStrokePoints(stroke.points, scaleAnchor_, scaleSx_, scaleSy_, scaleScratchPts_);
+            DrawStroke(dc, stroke, scaleScratchPts_, /*opaqueMask=*/false, /*extraRadius=*/0.0f,
+                       /*allowPressure=*/true);
+        }
     }
 
     // Per-stroke aura around selected strokes (same compositing order during
-    // drag and after drop: strokes first, knocked-out aura on top).
-    if (!selectedIndices_.empty() && selectionAuraBitmap_) {
+    // drag and after drop: strokes first, knocked-out aura on top). Skip during
+    // corner scale because stroke silhouettes change dynamically until drop.
+    if (!selectedIndices_.empty() && selectionAuraBitmap_ && !ShowsScaledGroup()) {
         const D2D1_RECT_F dest = OffsetRect(selectionAuraRect_, offset.x, offset.y);
         context->DrawBitmap(selectionAuraBitmap_.Get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                             nullptr, nullptr);
@@ -3351,7 +3724,7 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
 
     // Dashed selection box: subtle tint, phase-locked dashed halo + accent, corner brackets.
     if (!selectedIndices_.empty()) {
-        const D2D1_RECT_F box = OffsetRect(SelectionBox(), offset.x, offset.y);
+        const D2D1_RECT_F box = CurrentSelectionBox();
         const float halfMinSide = std::max(0.0f, std::min(box.right - box.left, box.bottom - box.top) * 0.5f);
         const float radius = std::min(kSelectionBoxRadiusDip * s, halfMinSide);
         const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(box, radius, radius);
@@ -3362,6 +3735,21 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
         brush->SetColor(kSelectionAccent);
         context->DrawRoundedRectangle(rr, brush, kSelectionBorderDip * s, EnsureSelectionBoxDashStyle(factory));
 
+        const float arm = std::max(radius, std::min(kSelectionCornerArmDip * s,
+                                                    std::min(box.right - box.left, box.bottom - box.top) * 0.5f));
+        // Each bracket follows the rounded border: edge -> corner arc -> edge.
+        const auto addBracket = [&](ID2D1GeometrySink* targetSink, D2D1_POINT_2F corner, float ux, float uy) {
+            targetSink->BeginFigure(D2D1::Point2F(corner.x + ux * arm, corner.y), D2D1_FIGURE_BEGIN_HOLLOW);
+            targetSink->AddLine(D2D1::Point2F(corner.x + ux * radius, corner.y));
+            targetSink->AddArc(D2D1::ArcSegment(D2D1::Point2F(corner.x, corner.y + uy * radius),
+                                                D2D1::SizeF(radius, radius), 0.0f,
+                                                (ux * uy > 0.0f) ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                                                                 : D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                                D2D1_ARC_SIZE_SMALL));
+            targetSink->AddLine(D2D1::Point2F(corner.x, corner.y + uy * arm));
+            targetSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        };
+
         ComPtr<ID2D1PathGeometry> corners;
         ComPtr<ID2D1GeometrySink> sink;
         HRESULT hr = factory ? factory->CreatePathGeometry(&corners) : E_POINTER;
@@ -3369,24 +3757,10 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
             hr = corners->Open(&sink);
         }
         if (SUCCEEDED(hr)) {
-            const float arm = std::max(radius, std::min(kSelectionCornerArmDip * s,
-                                                        std::min(box.right - box.left, box.bottom - box.top) * 0.5f));
-            // Each bracket follows the rounded border: edge -> corner arc -> edge.
-            const auto bracket = [&](D2D1_POINT_2F corner, float ux, float uy) {
-                sink->BeginFigure(D2D1::Point2F(corner.x + ux * arm, corner.y), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink->AddLine(D2D1::Point2F(corner.x + ux * radius, corner.y));
-                sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(corner.x, corner.y + uy * radius),
-                                              D2D1::SizeF(radius, radius), 0.0f,
-                                              (ux * uy > 0.0f) ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
-                                                               : D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                              D2D1_ARC_SIZE_SMALL));
-                sink->AddLine(D2D1::Point2F(corner.x, corner.y + uy * arm));
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-            };
-            bracket(D2D1::Point2F(box.left, box.top), 1.0f, 1.0f);
-            bracket(D2D1::Point2F(box.right, box.top), -1.0f, 1.0f);
-            bracket(D2D1::Point2F(box.right, box.bottom), -1.0f, -1.0f);
-            bracket(D2D1::Point2F(box.left, box.bottom), 1.0f, -1.0f);
+            addBracket(sink.Get(), D2D1::Point2F(box.left, box.top), 1.0f, 1.0f);
+            addBracket(sink.Get(), D2D1::Point2F(box.right, box.top), -1.0f, 1.0f);
+            addBracket(sink.Get(), D2D1::Point2F(box.right, box.bottom), -1.0f, -1.0f);
+            addBracket(sink.Get(), D2D1::Point2F(box.left, box.bottom), 1.0f, -1.0f);
             hr = sink->Close();
         }
         if (SUCCEEDED(hr)) {
@@ -3394,6 +3768,39 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
             context->DrawGeometry(corners.Get(), brush, (kSelectionCornerWidthDip + 2.0f) * s, roundStyle);
             brush->SetColor(kSelectionGlow);
             context->DrawGeometry(corners.Get(), brush, kSelectionCornerWidthDip * s, roundStyle);
+        }
+
+        if (const SelectionHandle activeCorner = ActiveScaleHandle(); activeCorner != SelectionHandle::None && factory) {
+            ComPtr<ID2D1PathGeometry> activeGeo;
+            ComPtr<ID2D1GeometrySink> activeSink;
+            HRESULT activeHr = factory->CreatePathGeometry(&activeGeo);
+            if (SUCCEEDED(activeHr)) {
+                activeHr = activeGeo->Open(&activeSink);
+            }
+            if (SUCCEEDED(activeHr)) {
+                switch (activeCorner) {
+                case SelectionHandle::TopLeft:
+                    addBracket(activeSink.Get(), D2D1::Point2F(box.left, box.top), 1.0f, 1.0f);
+                    break;
+                case SelectionHandle::TopRight:
+                    addBracket(activeSink.Get(), D2D1::Point2F(box.right, box.top), -1.0f, 1.0f);
+                    break;
+                case SelectionHandle::BottomRight:
+                    addBracket(activeSink.Get(), D2D1::Point2F(box.right, box.bottom), -1.0f, -1.0f);
+                    break;
+                case SelectionHandle::BottomLeft:
+                    addBracket(activeSink.Get(), D2D1::Point2F(box.left, box.bottom), 1.0f, -1.0f);
+                    break;
+                case SelectionHandle::None:
+                default:
+                    break;
+                }
+                activeHr = activeSink->Close();
+            }
+            if (SUCCEEDED(activeHr)) {
+                brush->SetColor(kLassoCore);
+                context->DrawGeometry(activeGeo.Get(), brush, kSelectionCornerWidthDip * s, roundStyle);
+            }
         }
     }
 
@@ -3474,6 +3881,20 @@ void StrokeEngine::TranslateStrokes(const std::vector<size_t>& indices, float dx
             RequestRegionReplay(CachedBounds(stroke, dpiScale_));
         }
         TranslateStroke(stroke, dx, dy, dpiScale_);
+        RequestRegionReplay(stroke.bounds);
+    }
+}
+
+void StrokeEngine::ApplyTransformedStrokes(const std::vector<TransformedStroke>& items, bool useAfter)
+{
+    for (const TransformedStroke& item : items) {
+        if (item.index >= completedStrokes_.size()) {
+            continue;
+        }
+        Stroke& stroke = completedStrokes_[item.index];
+        RequestRegionReplay(CachedBounds(stroke, dpiScale_));
+        stroke.points = useAfter ? item.afterPoints : item.beforePoints;
+        stroke.bounds = ComputeStrokeBounds(stroke, dpiScale_);
         RequestRegionReplay(stroke.bounds);
     }
 }

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1113,6 +1114,244 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         }
         CHECK(dashPx > 15);
         CHECK(gapPx > 15);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: corner scaling, Shift aspect lock, constant stroke width, flip, undo/redo");
+    {
+        CHECK(wind::CursorManager::SizeNWSE() != nullptr);
+        CHECK(wind::CursorManager::SizeNESW() != nullptr);
+
+        constexpr UINT kW = 600;
+        constexpr UINT kH = 500;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.smoothingEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f);
+        cfg.penSizesDip[1] = 4.0f;
+        cfg.rectCornerRadiusDip = 0.0f;
+        cfg.shapeFilled = false;
+        cfg.shapeDashed = false;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> inkCtx;
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(inkRt->QueryInterface(IID_PPV_ARGS(&inkCtx))));
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(inkCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        const auto readTargetPixels = [&](ID2D1BitmapRenderTarget* rt, std::vector<uint8_t>& out) -> bool {
+            wind::ComPtr<ID2D1Bitmap> bmp;
+            rt->GetBitmap(&bmp);
+            if (!bmp || FAILED(staging->CopyFromBitmap(nullptr, bmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            out.resize(static_cast<size_t>(kW) * kH * 4);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(out.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto readInkPixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            return readTargetPixels(inkRt.Get(), out);
+        };
+        const auto renderFramePixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            return readTargetPixels(frameRt.Get(), out);
+        };
+        const auto countVerticalStrokePx = [&](const std::vector<uint8_t>& px, UINT x, UINT yLo, UINT yHi) -> int {
+            int count = 0;
+            for (UINT y = yLo; y <= yHi; ++y) {
+                if (px[(static_cast<size_t>(y) * kW + x) * 4 + 3] > 128) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // Tiny 1-dot selection still preserves an interior region for move drags.
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(50.0f, 50.0f), false);
+        engine.EndStroke(D2D1::Point2F(50.0f, 50.0f), false);
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        const D2D1_RECT_F dotBox = engine.GetSelectionBox();
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(dotBox.left, dotBox.top)) ==
+              wind::SelectionHandle::TopLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(50.0f, 50.0f)) == wind::SelectionHandle::None);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(50.0f, 50.0f)));
+        engine.ClearAll(inkRt.Get());
+
+        // Draw a 100x50 rectangle (4px border) + interior Pen stroke, then select all.
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(120.0f, 125.0f), false);
+        engine.EndStroke(D2D1::Point2F(180.0f, 125.0f), false);
+
+        std::vector<uint8_t> beforeInk;
+        REQUIRE(readInkPixels(beforeInk));
+        const int beforeThick = countVerticalStrokePx(beforeInk, 150, 90, 110);
+        CHECK(beforeThick >= 3 && beforeThick <= 5);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        const D2D1_RECT_F box0 = engine.GetSelectionBox();
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.left, box0.top)) == wind::SelectionHandle::TopLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.right, box0.top)) == wind::SelectionHandle::TopRight);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.right, box0.bottom)) ==
+              wind::SelectionHandle::BottomRight);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.left, box0.bottom)) ==
+              wind::SelectionHandle::BottomLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(150.0f, 125.0f)) == wind::SelectionHandle::None);
+
+        // Short click on a corner leaves selection and geometry unchanged.
+        engine.BeginStroke(D2D1::Point2F(box0.left, box0.top), false);
+        engine.AddStrokePoint(D2D1::Point2F(box0.left + 2.0f, box0.top + 2.0f), false);
+        engine.EndStroke(D2D1::Point2F(box0.left + 2.0f, box0.top + 2.0f), false);
+        CHECK(engine.GetSelectedCount() == 2);
+        CHECK(std::fabs(engine.GetSelectionBox().left - box0.left) < 0.01f);
+
+        // Free asymmetric stretch from BottomRight (+150, +50 -> 2.5x width, 2.0x height).
+        const D2D1_POINT_2F br0 = D2D1::Point2F(box0.right, box0.bottom);
+        const D2D1_POINT_2F brFree = D2D1::Point2F(box0.right + 150.0f, box0.bottom + 50.0f);
+        engine.BeginStroke(br0, false);
+        CHECK(engine.IsScalingSelection());
+        CHECK(engine.ActiveScaleHandle() == wind::SelectionHandle::BottomRight);
+        engine.AddStrokePoint(brFree, false);
+        CHECK(engine.IsScalingSelection());
+        CHECK(!engine.IsDraggingSelection());
+        CHECK(engine.FlushToInkTarget(factory, inkRt.Get()).needsRender);
+        const D2D1_RECT_F liveFreeBox = engine.GetSelectionBox();
+        CHECK(std::fabs(liveFreeBox.left - box0.left) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.top - box0.top) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.right - (box0.right + 150.0f)) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.bottom - (box0.bottom + 50.0f)) < 0.01f);
+        // Live vector preview draws stretched bottom edge at y=200 on the overlay while ink is hidden.
+        std::vector<uint8_t> liveOverlayFrame;
+        REQUIRE(renderFramePixels(liveOverlayFrame));
+        CHECK(countVerticalStrokePx(liveOverlayFrame, 225, 190, 210) >= 3);
+        std::vector<uint8_t> hiddenInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), hiddenInk));
+        CHECK(countVerticalStrokePx(hiddenInk, 150, 90, 110) == 0);
+        engine.EndStroke(brFree, false);
+        CHECK(!engine.IsSelecting());
+
+        std::vector<uint8_t> afterFreeInk;
+        REQUIRE(readInkPixels(afterFreeInk));
+        const D2D1_RECT_F freeBox = engine.GetSelectionBox();
+        CHECK(std::fabs(freeBox.right - (box0.right + 150.0f)) < 0.01f);
+        CHECK(std::fabs(freeBox.bottom - (box0.bottom + 50.0f)) < 0.01f);
+        // Stroke width stays constant on both top and stretched bottom horizontal edges.
+        const int afterTopThick = countVerticalStrokePx(afterFreeInk, 225, 90, 110);
+        const int afterBottomThick = countVerticalStrokePx(afterFreeInk, 225, 190, 210);
+        CHECK(std::abs(afterTopThick - beforeThick) <= 1);
+        CHECK(std::abs(afterBottomThick - beforeThick) <= 1);
+
+        // Lossless Undo / Redo restores exact pre- and post-scale ink layers.
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(!engine.HasSelection());
+        std::vector<uint8_t> undoInk;
+        REQUIRE(readInkPixels(undoInk));
+        CHECK(undoInk == beforeInk);
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        std::vector<uint8_t> redoInk;
+        REQUIRE(readInkPixels(redoInk));
+        CHECK(redoInk == afterFreeInk);
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.SelectAll());
+        CHECK(std::fabs(engine.GetSelectionBox().right - box0.right) < 0.01f);
+
+        // Shift locks aspect ratio proportionally and responds live to Shift toggles.
+        engine.BeginStroke(br0, true);
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        const D2D1_RECT_F shiftLive1 = engine.GetSelectionBox();
+        const float dW1 = (shiftLive1.right - shiftLive1.left) - (box0.right - box0.left);
+        const float dH1 = (shiftLive1.bottom - shiftLive1.top) - (box0.bottom - box0.top);
+        CHECK(dW1 > 79.0f && dW1 < 81.0f);
+        CHECK(std::fabs(dW1 - 2.0f * dH1) < 0.01f);
+        // Toggle Shift off mid-drag -> snaps back to pure horizontal stretch.
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), false);
+        const D2D1_RECT_F unshiftLive = engine.GetSelectionBox();
+        CHECK(std::fabs(unshiftLive.right - (box0.right + 100.0f)) < 0.01f);
+        CHECK(std::fabs(unshiftLive.bottom - box0.bottom) < 0.01f);
+        // Toggle Shift back on -> aspect ratio re-locks cleanly.
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        const D2D1_RECT_F resLocked = engine.GetSelectionBox();
+        const float dW2 = (resLocked.right - resLocked.left) - (box0.right - box0.left);
+        const float dH2 = (resLocked.bottom - resLocked.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dW2 - 2.0f * dH2) < 0.01f);
+        engine.EndStroke(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        const D2D1_RECT_F committedShift = engine.GetSelectionBox();
+        const float dWc = (committedShift.right - committedShift.left) - (box0.right - box0.left);
+        const float dHc = (committedShift.bottom - committedShift.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dWc - 2.0f * dHc) < 0.01f);
+
+        // Cancel mid-scale restores exact pre-scale bounds and pushes no history.
+        const bool canRedoBeforeCancel = engine.GetState().canRedo;
+        engine.BeginStroke(D2D1::Point2F(committedShift.left, committedShift.top), false);
+        engine.AddStrokePoint(D2D1::Point2F(committedShift.left - 30.0f, committedShift.top - 20.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        engine.CancelActiveStroke();
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetState().canRedo == canRedoBeforeCancel);
+        CHECK(std::fabs(engine.GetSelectionBox().left - committedShift.left) < 0.01f);
+
+        // Dragging across the anchor mirrors the active handle and clamps >= 4 DIP.
+        engine.BeginStroke(D2D1::Point2F(committedShift.right, committedShift.bottom), false);
+        engine.AddStrokePoint(D2D1::Point2F(40.0f, committedShift.bottom), false);
+        CHECK(engine.ActiveScaleHandle() == wind::SelectionHandle::BottomLeft);
+        // Dragging right onto the TopLeft anchor never collapses to zero span.
+        engine.AddStrokePoint(D2D1::Point2F(100.0f, 100.0f), false);
+        const D2D1_RECT_F minBox = engine.GetSelectionBox();
+        CHECK(minBox.right - minBox.left >= 4.0f);
+        CHECK(minBox.bottom - minBox.top >= 4.0f);
+        engine.EndStroke(D2D1::Point2F(40.0f, committedShift.bottom), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
         engine.ClearDeviceResources();
     }
 

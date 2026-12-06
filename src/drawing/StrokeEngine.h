@@ -20,6 +20,14 @@ struct DirtyUpdate {
     RECT dirtyRect{}; // physical pixels, valid when needsRender && !fullRedraw
 };
 
+enum class SelectionHandle : uint8_t {
+    None,
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+};
+
 // Batched drawing pipeline with a pure-vector undo history.
 //
 // Pointer input is only recorded here; nothing touches the GPU until the
@@ -127,8 +135,12 @@ public:
     size_t GetSelectedCount() const noexcept;
     bool HasClipboard() const noexcept;
     bool IsPointInSelection(D2D1_POINT_2F pt) const noexcept;
-    bool IsSelecting() const noexcept;        // lasso loop, move or clone drag in progress
+    SelectionHandle HitTestSelectionHandle(D2D1_POINT_2F pt) const noexcept;
+    bool IsSelecting() const noexcept;         // lasso loop, move, clone or scale drag in progress
     bool IsDraggingSelection() const noexcept; // move or clone drag in progress
+    bool IsScalingSelection() const noexcept;  // corner scale drag in progress
+    SelectionHandle ActiveScaleHandle() const noexcept;
+    D2D1_RECT_F GetSelectionBox() const noexcept;
     bool SelectAll();
     // Cancels any selection drag and drops the selection; true if anything changed.
     bool ClearSelection();
@@ -158,6 +170,14 @@ private:
         Stroke stroke;
     };
 
+    // Exact before/after points for a scaled stroke so undo / redo remain
+    // bit-exact even after shrinking to minimum size.
+    struct TransformedStroke {
+        size_t index = 0;
+        std::vector<D2D1_POINT_2F> beforePoints;
+        std::vector<D2D1_POINT_2F> afterPoints;
+    };
+
     // Reversible history entry. Removals record each stroke's index in
     // descending order, so undo re-inserts them in reverse to restore Z-order.
     struct HistoryAction {
@@ -166,6 +186,7 @@ private:
             AddStrokes,   // `count` strokes appended at once (clone / duplicate / paste)
             EraseStrokes, // whole-stroke eraser swipe, Lasso delete or cut
             MoveStrokes,  // `indices` translated by (dx, dy)
+            ScaleStrokes, // corner scale via `transformed`
         };
         Kind kind = Kind::AddStroke;
         Stroke stroke;                      // populated while in redoStack_ for AddStroke
@@ -175,9 +196,10 @@ private:
         std::vector<size_t> indices;        // MoveStrokes
         float dx = 0.0f;                    // MoveStrokes
         float dy = 0.0f;
+        std::vector<TransformedStroke> transformed; // ScaleStrokes
     };
 
-    enum class SelectionDrag { None, Lasso, Move, Clone };
+    enum class SelectionDrag { None, Lasso, Move, Clone, Scale };
 
     bool IsStraightLineMode() const noexcept;
     bool IsIncrementalInkStroke() const noexcept;
@@ -199,6 +221,7 @@ private:
     bool DragEngaged() const noexcept;
     D2D1_POINT_2F DragOffset() const noexcept;
     bool ShowsDraggedGroup() const noexcept;
+    bool ShowsScaledGroup() const noexcept;
     bool ShowsLassoLoop() const noexcept;
     bool ExtendLasso(D2D1_POINT_2F pt, D2D1_RECT_F& changed);
     int HitTopmostStroke(D2D1_POINT_2F pt) const;
@@ -206,6 +229,10 @@ private:
     void SetSelection(std::vector<size_t> indices);
     void SetSelectionHidden(bool hidden);
     D2D1_RECT_F SelectionBox() const noexcept;
+    D2D1_RECT_F CurrentSelectionBox() const noexcept;
+    D2D1_RECT_F ComputeSelectionGeomBounds() const noexcept;
+    void UpdateScaleTransform();
+    void ApplyTransformedStrokes(const std::vector<TransformedStroke>& items, bool useAfter);
     bool ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const;
     float LassoOverlayPad() const noexcept;
     bool HasSelectionOverlay() const noexcept;
@@ -298,6 +325,13 @@ private:
     D2D1_RECT_F selectionBounds_{};       // conservative union of cached stroke bounds (replay / dirty rects)
     D2D1_RECT_F selectionVisualBounds_{}; // exact tight union of strokes + aura outline (selection box)
     SelectionDrag selectionDrag_ = SelectionDrag::None;
+    SelectionHandle scaleHandle_ = SelectionHandle::None;
+    D2D1_RECT_F scaleStartGeomBounds_{};  // raw point bounds anchored at start of corner scale
+    D2D1_POINT_2F scaleAnchor_{};
+    float scaleSx_ = 1.0f;
+    float scaleSy_ = 1.0f;
+    D2D1_RECT_F scaledVisualBounds_{};    // live tight visual bounds during corner scale
+    D2D1_RECT_F scaledStrokeBounds_{};    // live conservative stroke bounds during corner scale
     // The loop's last vertex is always the exact pointer position; earlier
     // vertices are kept only where the path bends (see ExtendLasso()).
     std::vector<D2D1_POINT_2F> lassoPoints_;
@@ -316,6 +350,11 @@ private:
     D2D1_RECT_F boxOverlayBounds_{};   // selection box, plus the dragged group inside it
     bool boxOverlayValid_ = false;
     bool groupOverlayShown_ = false;
+    bool scaleOverlayShown_ = false;
+    SelectionHandle overlayScaleHandle_ = SelectionHandle::None;
+    float overlayScaleSx_ = 1.0f;
+    float overlayScaleSy_ = 1.0f;
+    mutable std::vector<D2D1_POINT_2F> scaleScratchPts_;
     D2D1_RECT_F lassoOverlayBounds_{};
     bool lassoOverlayValid_ = false;
     // A move / clone drag blits the group from this bitmap, rendered once when

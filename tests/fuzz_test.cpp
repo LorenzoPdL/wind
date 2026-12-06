@@ -534,12 +534,13 @@ private:
         return static_cast<wind::ToolType>(rng_.Int(0, static_cast<int>(wind::kToolTypeCount) - 1));
     }
 
-    // A point inside the current selection box, if random probing finds one.
+    // A point inside the current selection box (avoiding corner handles), if random probing finds one.
     bool PointInSelection(D2D1_POINT_2F& out)
     {
         for (int i = 0; i < 200 && engine_.HasSelection(); ++i) {
             out = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
-            if (engine_.IsPointInSelection(out)) {
+            if (engine_.IsPointInSelection(out) &&
+                engine_.HitTestSelectionHandle(out) == wind::SelectionHandle::None) {
                 return true;
             }
         }
@@ -597,9 +598,9 @@ private:
             const bool alreadyQueued = engine_.HasPendingUpdate();
             engine_.AddStrokePoint(p, shift);
             travel = std::max(travel, std::hypot(p.x - start.x, p.y - start.y));
-            // A press inside the current selection box starts a move instead.
-            const bool loopVisible =
-                !engine_.IsDraggingSelection() && travel >= kSelectClickTravelDip * dpi_ + 0.01f;
+            // A press on a corner handle or inside the selection box starts a scale/move instead.
+            const bool loopVisible = !engine_.IsDraggingSelection() && !engine_.IsScalingSelection() &&
+                                     travel >= kSelectClickTravelDip * dpi_ + 0.01f;
             if (loopVisible && !alreadyQueued && (p.x != prev.x || p.y != prev.y) &&
                 !CHECK(engine_.HasPendingUpdate())) {
                 std::fprintf(stderr, "  lasso move %d to (%.1f, %.1f) queued no frame\n", i, p.x, p.y);
@@ -616,13 +617,13 @@ private:
     // maintained ink layer equal to a full replay (checked by HistoryOp).
     void SelectionOp()
     {
-        const int op = rng_.Int(0, 11);
+        const int op = rng_.Int(0, 12);
         engine_.SetTool(wind::ToolType::Lasso);
         const size_t strokesBefore = engine_.GetStrokeCount();
         const size_t selectedBefore = engine_.GetSelectedCount();
         bool applied = false;
         D2D1_POINT_2F inside{};
-        const bool needsSelection = op >= 3 && op <= 10 && op != 8;
+        const bool needsSelection = op >= 3 && (op <= 10 || op == 12) && op != 8;
         if (needsSelection && !engine_.HasSelection()) {
             if (rng_.Chance(0.5)) {
                 Log("  pre-select all"); engine_.SelectAll();
@@ -675,6 +676,21 @@ private:
         case 10:
             Log("nudge"); applied = engine_.NudgeSelection(rng_.Float(-12.0f, 12.0f), rng_.Float(-12.0f, 12.0f));
             break;
+        case 12: {
+            const D2D1_RECT_F box = engine_.GetSelectionBox();
+            if (box.right > box.left && box.bottom > box.top) {
+                const int corner = rng_.Int(0, 3);
+                const D2D1_POINT_2F handlePt = D2D1::Point2F(
+                    (corner == 1 || corner == 2) ? box.right : box.left,
+                    (corner == 2 || corner == 3) ? box.bottom : box.top);
+                if (engine_.HitTestSelectionHandle(handlePt) != wind::SelectionHandle::None) {
+                    Log("scale drag");
+                    Drag(handlePt, rng_.Chance(0.5), false, rng_.Int(1, 20));
+                    applied = true;
+                }
+            }
+            break;
+        }
         default:
             Log("clear selection"); applied = engine_.ClearSelection();
             break;
@@ -1454,11 +1470,14 @@ bool CheckDragOverlayParity(wind::GraphicsDevice& graphics, Rng& rng, int round,
     engine.FlushToInkTarget(factory, ink.target.Get());
 
     const bool clone = rng.Chance(0.5);
+    const auto isMoveStart = [&](D2D1_POINT_2F p) {
+        return engine.IsPointInSelection(p) && engine.HitTestSelectionHandle(p) == wind::SelectionHandle::None;
+    };
     D2D1_POINT_2F start{};
-    for (int i = 0; i < 400 && !engine.IsPointInSelection(start); ++i) {
+    for (int i = 0; i < 400 && !isMoveStart(start); ++i) {
         start = D2D1::Point2F(rng.Float(0.0f, kW), rng.Float(0.0f, kH));
     }
-    if (!engine.IsPointInSelection(start)) {
+    if (!isMoveStart(start)) {
         return true; // a sliver of a selection random probing missed: nothing to drag
     }
     const D2D1_POINT_2F end = D2D1::Point2F(start.x + rng.Float(-120.0f, 120.0f), start.y + rng.Float(-90.0f, 90.0f));
