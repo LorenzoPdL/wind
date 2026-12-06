@@ -6,6 +6,18 @@ Press a global hotkey to freeze the monitor under your cursor, draw over anythin
 
 ---
 
+## Download
+
+Prebuilt 64-bit Windows binaries (Windows 10 1809+ / Windows 11, no installer or external runtime required) are available on the [GitHub Releases](https://github.com/LorenzoPdL/wind/releases/latest) page:
+
+1. Download `wind-<version>-win64.zip` (or `wind_overlay.exe`) from the [latest release](https://github.com/LorenzoPdL/wind/releases/latest).
+2. Extract and run `wind_overlay.exe` — it starts in the system tray.
+3. Press `Alt + \`` (or click the tray icon) to freeze the screen and start drawing.
+
+> **Note:** Because the binary is not code-signed, Windows SmartScreen may show a warning on first launch (*More info → Run anyway*).
+
+---
+
 ## Features
 
 - **Instant Freeze-Screen Capture:** Captures the active monitor under the cursor onto a fullscreen per-monitor DPI-aware canvas (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`).

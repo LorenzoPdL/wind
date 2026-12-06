@@ -10,6 +10,11 @@ if(NOT WIN32)
     message(FATAL_ERROR "wind_overlay targets Windows 10 1809+ only.")
 endif()
 
+# Link the CRT statically so distributed binaries run without requiring the VC++ Redistributable.
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 option(WIND_BUILD_TESTS "Build smoke tests" ON)
 
 # Warning / language flags applied to every target we build.
@@ -82,8 +87,8 @@ target_link_libraries(wind_overlay PRIVATE wind_core)
 wind_apply_compile_options(wind_overlay)
 
 if(MINGW)
-    # wWinMain entry point under MinGW.
-    target_link_options(wind_overlay PRIVATE -municode)
+    # wWinMain entry point and static runtime under MinGW.
+    target_link_options(wind_overlay PRIVATE -municode -static)
 endif()
 
 # ------------------------------------------------------------------------------
