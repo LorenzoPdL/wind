@@ -83,6 +83,15 @@ public:
     // Called by the keyboard focus window on WM_KEYUP / WM_SYSKEYUP so a
     // keyboard-triggered hold-to-flick radial menu commits on release.
     bool NotifyTriggerKeyUp(UINT vk);
+    // Called by sibling overlay windows (FreezeCanvas, FloatingToolbox) while
+    // hold-to-flick is active and a Windows Ink pen moves outside the disc
+    // (SetCapture does not capture WM_POINTER*, and a barrel+touch contact is
+    // implicitly captured by FreezeCanvas).
+    bool IsHoldTracking() const noexcept;
+    bool IsPenHoldActive() const noexcept;
+    bool NotifyPenPointerUpdate(POINT screenPt, bool barrelDown);
+    bool NotifyPenPointerLeave();
+    void SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept;
     void Dismiss();       // ~110 ms scale-down + fade, then HideImmediate()
     void HideImmediate(); // hides and frees every GPU / composition resource
 
@@ -174,6 +183,7 @@ private:
     void CommitConfig(const AppConfig& next);
     void TrackLeave();
     void FinishDismiss();
+    bool HandlePointerMessage(UINT msg, WPARAM wParam);
 
     HINSTANCE hInstance_ = nullptr;
     GraphicsDevice* graphics_ = nullptr;
@@ -183,9 +193,17 @@ private:
 
     bool visible_ = false;
     bool dismissing_ = false;
-    bool holdTracking_ = false; // trigger button/key held since Show(): flick mode
+    bool holdTracking_ = false; // trigger button/key/barrel held since Show(): flick mode
     RadialTrigger holdTrigger_{};
     bool trackingMouse_ = false;
+    bool penInRange_ = false;
+    bool penBarrelDown_ = false;
+    bool* sharedPenBarrelDown_ = nullptr;
+    bool& BarrelDown() noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
+    bool BarrelDown() const noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
+    bool penTrackingActive_ = false; // pen has driven hover during the current hold
+    UINT32 activePenId_ = 0;
+    POINT lastPenScreenPt_{};
     Hit hovered_{};
     Hit pressed_{};
     int wheelAccum_ = 0;

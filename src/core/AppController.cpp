@@ -325,6 +325,14 @@ bool AppController::Initialize(HINSTANCE hInstance)
         }
     });
     canvas_.SetCursorRefreshCallback([this] { RefreshCursor(); });
+    canvas_.SetPenHoldCallbacks(
+        [this](POINT screenPt, bool barrelDown) {
+            return radialMenuInitialized_ && radialMenu_.NotifyPenPointerUpdate(screenPt, barrelDown);
+        },
+        [this]() {
+            return radialMenuInitialized_ && radialMenu_.NotifyPenPointerLeave();
+        });
+    canvas_.SetSharedPenBarrelState(&penBarrelDown_);
 
     ToolboxCallbacks toolboxCallbacks{};
     toolboxCallbacks.onSelectTool = [this](ToolType tool) {
@@ -390,6 +398,13 @@ bool AppController::Initialize(HINSTANCE hInstance)
         ApplyConfig(updated, true);
     };
     toolboxCallbacks.onCursorRefresh = [this] { RefreshCursor(); };
+    toolboxCallbacks.onPenHoldUpdate = [this](POINT screenPt, bool barrelDown) {
+        return radialMenuInitialized_ && radialMenu_.NotifyPenPointerUpdate(screenPt, barrelDown);
+    };
+    toolboxCallbacks.onPenHoldLeave = [this]() {
+        return radialMenuInitialized_ && radialMenu_.NotifyPenPointerLeave();
+    };
+    toolboxCallbacks.sharedPenBarrelDown = &penBarrelDown_;
     toolboxCallbacks.onClose = [this] { DeactivateFreeze(); };
 
     toolboxInitialized_ = toolbox_.Initialize(hInstance_, &graphics_, std::move(toolboxCallbacks));
@@ -431,9 +446,12 @@ bool AppController::Initialize(HINSTANCE hInstance)
     radialMenuInitialized_ = radialMenu_.Initialize(hInstance_, &graphics_, std::move(radialCallbacks));
     if (!radialMenuInitialized_) {
         DebugLog(L"RadialMenu::Initialize failed; continuing without cursor radial menu");
-    } else if (radialMenu_.GetHwnd() != nullptr && canvas_.GetHwnd() != nullptr) {
-        SetWindowLongPtrW(radialMenu_.GetHwnd(), GWLP_HWNDPARENT,
-                          reinterpret_cast<LONG_PTR>(canvas_.GetHwnd()));
+    } else {
+        radialMenu_.SetSharedPenBarrelState(&penBarrelDown_);
+        if (radialMenu_.GetHwnd() != nullptr && canvas_.GetHwnd() != nullptr) {
+            SetWindowLongPtrW(radialMenu_.GetHwnd(), GWLP_HWNDPARENT,
+                              reinterpret_cast<LONG_PTR>(canvas_.GetHwnd()));
+        }
     }
 
     ConfigPanelCallbacks panelCallbacks{};

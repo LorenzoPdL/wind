@@ -96,7 +96,8 @@ public:
     // inside the selection moves it (Alt: clones it), anywhere else draws a
     // lasso loop; a short click picks the topmost stroke. Shift adds to /
     // toggles the selection, or constrains a move to 45-degree steps.
-    void BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
+    void BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false,
+                     bool isStylus = false);
     void AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
     void EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
     void CancelActiveStroke();

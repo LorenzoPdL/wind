@@ -1850,6 +1850,8 @@ bool TestAppConfigPersistence()
     wind::AppConfig saved = wind::AppConfig::Default();
     saved.smoothingEnabled = false;
     saved.smoothingStrength = 0.82f;
+    saved.stylusSmoothingEnabled = true;
+    saved.stylusSmoothingStrength = 0.34f;
     saved.drawingSensitivity = 0.45f;
     saved.sensitivityAlwaysWhileFrozen = true;
     saved.eraserWholeStroke = true;
@@ -1895,6 +1897,8 @@ bool TestAppConfigPersistence()
 
     CHECK(loaded.smoothingEnabled == saved.smoothingEnabled);
     CHECK(wind::FloatNearlyEqual(loaded.smoothingStrength, saved.smoothingStrength));
+    CHECK(loaded.stylusSmoothingEnabled == saved.stylusSmoothingEnabled);
+    CHECK(wind::FloatNearlyEqual(loaded.stylusSmoothingStrength, saved.stylusSmoothingStrength));
     CHECK(wind::FloatNearlyEqual(loaded.drawingSensitivity, saved.drawingSensitivity));
     CHECK(loaded.sensitivityAlwaysWhileFrozen == saved.sensitivityAlwaysWhileFrozen);
     CHECK(loaded.eraserWholeStroke == saved.eraserWholeStroke);
@@ -1988,7 +1992,13 @@ bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
                     const wind::MonitorInfo& monitor)
 {
     Section("RadialMenu::Initialize & OBS exclusion");
+    wind::ToolType pickedTool = wind::ToolType::Lasso;
+    int toolPickCount = 0;
     wind::RadialMenuCallbacks callbacks{};
+    callbacks.onSelectTool = [&](wind::ToolType tool) {
+        pickedTool = tool;
+        ++toolPickCount;
+    };
     REQUIRE(menu.Initialize(GetModuleHandleW(nullptr), &graphics, std::move(callbacks)));
     const HWND hwnd = menu.GetHwnd();
     REQUIRE(hwnd != nullptr);
@@ -2066,6 +2076,81 @@ bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
     CHECK(menu.NotifyTriggerKeyUp('Q'));
     CHECK(menu.IsVisible());
     menu.HideImmediate();
+    CHECK(!menu.IsVisible());
+
+    Section("RadialMenu stylus PenBarrel hold-to-flick & right-click suppression");
+    toolPickCount = 0;
+    pickedTool = wind::ToolType::Lasso;
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::PenBarrel(42u)));
+    CHECK(menu.IsVisible());
+    CHECK(menu.IsHoldTracking());
+    CHECK(menu.IsPenHoldActive());
+    CHECK(GetCapture() != hwnd); // PenBarrel never steals mouse capture
+    // A promoted or stray WM_RBUTTONDOWN during a pen barrel hold must not dismiss.
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(0, 0));
+    CHECK(menu.IsVisible());
+    CHECK(!menu.IsDismissing());
+    CHECK(menu.IsPenHoldActive());
+    // Flick far above the disc (outer Pen wedge extends to infinity) and release barrel.
+    const POINT farTop{ anchor.x, anchor.y - 260 };
+    CHECK(menu.NotifyPenPointerUpdate(farTop, true));
+    CHECK(menu.IsPenHoldActive());
+    CHECK(menu.NotifyPenPointerUpdate(farTop, false));
+    CHECK(toolPickCount == 1);
+    CHECK(pickedTool == wind::ToolType::Pen);
+    CHECK(menu.IsDismissing());
+    menu.HideImmediate();
+
+    // Quick barrel tap over the hub stays open in tap-to-click mode.
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::PenBarrel(43u)));
+    CHECK(menu.NotifyPenPointerUpdate(anchor, false));
+    CHECK(menu.IsVisible());
+    CHECK(!menu.IsDismissing());
+    CHECK(!menu.IsHoldTracking());
+    menu.HideImmediate();
+
+    // Pen physically leaving range mid-flick finishes the hold at the last flick point.
+    toolPickCount = 0;
+    pickedTool = wind::ToolType::Lasso;
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::PenBarrel(44u)));
+    CHECK(menu.NotifyPenPointerUpdate(farTop, true));
+    CHECK(menu.NotifyPenPointerLeave());
+    CHECK(toolPickCount == 1);
+    CHECK(pickedTool == wind::ToolType::Pen);
+    CHECK(menu.IsDismissing());
+    menu.HideImmediate();
+
+    // Keyboard-triggered hold + stylus flick: when 'Q' is not physically down,
+    // NotifyPenPointerUpdate detects the missed key-up and commits at the stylus point.
+    toolPickCount = 0;
+    pickedTool = wind::ToolType::Lasso;
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::Key('Q')));
+    CHECK(menu.NotifyPenPointerUpdate(farTop, false));
+    CHECK(toolPickCount == 1);
+    CHECK(pickedTool == wind::ToolType::Pen);
+    CHECK(menu.IsDismissing());
+    // Shared barrel state must stay in sync across repeated open/release/dismiss
+    // cycles so consecutive barrel presses never drop every other press.
+    bool sharedBarrel = false;
+    menu.SetSharedPenBarrelState(&sharedBarrel);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(!sharedBarrel);
+        REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr,
+                          wind::RadialTrigger::PenBarrel(static_cast<UINT32>(50 + i))));
+        CHECK(sharedBarrel);
+        CHECK(menu.NotifyPenPointerUpdate(farTop, false));
+        CHECK(!sharedBarrel);
+        CHECK(menu.IsDismissing());
+        menu.HideImmediate();
+    }
+    // Dismissing while barrel is held (tap-mode barrel toggle) must NOT clear
+    // sharedBarrel so the canvas won't immediately re-open on the next frame.
+    sharedBarrel = true;
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::TapOnly()));
+    menu.Dismiss();
+    CHECK(sharedBarrel);
+    menu.HideImmediate();
+    menu.SetSharedPenBarrelState(nullptr);
     CHECK(!menu.IsVisible());
     return true;
 }

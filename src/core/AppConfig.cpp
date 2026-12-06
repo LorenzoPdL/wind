@@ -350,6 +350,10 @@ bool LoadConfig(AppConfig& outConfig, const std::wstring& path) {
             ParseBool(val, cfg.smoothingEnabled);
         } else if (key == "smoothing_strength") {
             ParseFloat(val, cfg.smoothingStrength);
+        } else if (key == "stylus_smoothing_enabled") {
+            ParseBool(val, cfg.stylusSmoothingEnabled);
+        } else if (key == "stylus_smoothing_strength") {
+            ParseFloat(val, cfg.stylusSmoothingStrength);
         } else if (key == "drawing_sensitivity") {
             ParseFloat(val, cfg.drawingSensitivity);
         } else if (key == "sensitivity_always_while_frozen") {
@@ -458,6 +462,8 @@ bool SaveConfig(const AppConfig& config, const std::wstring& path) {
     out << "# Wind Freeze Draw Configuration\n";
     out << "smoothing_enabled=" << (clean.smoothingEnabled ? "1" : "0") << "\n";
     out << "smoothing_strength=" << FormatFloat(clean.smoothingStrength) << "\n";
+    out << "stylus_smoothing_enabled=" << (clean.stylusSmoothingEnabled ? "1" : "0") << "\n";
+    out << "stylus_smoothing_strength=" << FormatFloat(clean.stylusSmoothingStrength) << "\n";
     out << "drawing_sensitivity=" << FormatFloat(clean.drawingSensitivity) << "\n";
     out << "sensitivity_always_while_frozen=" << (clean.sensitivityAlwaysWhileFrozen ? "1" : "0") << "\n";
     out << "eraser_whole_stroke=" << (clean.eraserWholeStroke ? "1" : "0") << "\n";

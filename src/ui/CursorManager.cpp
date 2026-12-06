@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace wind {
@@ -154,6 +156,69 @@ bool CursorManager::IsPenOrTouchMouseMessage() noexcept {
     constexpr DWORD kSignatureMask = 0xFFFFFF00u;
     constexpr DWORD kPenOrTouchSignature = 0xFF515700u;
     return (static_cast<DWORD>(GetMessageExtraInfo()) & kSignatureMask) == kPenOrTouchSignature;
+}
+
+bool CursorManager::IsPenMouseMessage() noexcept {
+    constexpr DWORD kPenMask = 0xFFFFFF80u;
+    constexpr DWORD kPenSignature = 0xFF515700u;
+    return (static_cast<DWORD>(GetMessageExtraInfo()) & kPenMask) == kPenSignature;
+}
+
+void CursorManager::DisableWindowsInkFeedback(HWND hwnd) noexcept {
+    if (!hwnd) {
+        return;
+    }
+    constexpr FEEDBACK_TYPE kFeedbacks[] = {
+        FEEDBACK_PEN_BARRELVISUALIZATION,
+        FEEDBACK_PEN_TAP,
+        FEEDBACK_PEN_DOUBLETAP,
+        FEEDBACK_PEN_PRESSANDHOLD,
+        FEEDBACK_PEN_RIGHTTAP,
+        FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+        FEEDBACK_TOUCH_TAP,
+        FEEDBACK_TOUCH_DOUBLETAP,
+        FEEDBACK_TOUCH_PRESSANDHOLD,
+        FEEDBACK_TOUCH_RIGHTTAP,
+    };
+    BOOL enabled = FALSE;
+    for (const FEEDBACK_TYPE fb : kFeedbacks) {
+        SetWindowFeedbackSetting(hwnd, fb, 0, sizeof(enabled), &enabled);
+    }
+}
+
+bool CursorManager::IsPenBarrelDown(const POINTER_PEN_INFO& penInfo) noexcept {
+    return (penInfo.penFlags & PEN_FLAG_BARREL) != 0 ||
+           (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0;
+}
+
+void CursorManager::StylusTrace(const wchar_t* fmt, ...) noexcept {
+    static const int enabled = []() noexcept -> int {
+        wchar_t val[8]{};
+        const DWORD n = GetEnvironmentVariableW(L"WIND_STYLUS_LOG", val, 8);
+        return (n > 0 && val[0] == L'1') ? 1 : 0;
+    }();
+    if (!enabled || !fmt) {
+        return;
+    }
+    static wchar_t logPath[MAX_PATH]{};
+    if (logPath[0] == L'\0') {
+        const DWORD n = GetTempPathW(MAX_PATH, logPath);
+        if (n == 0 || n + 18 >= MAX_PATH) {
+            return;
+        }
+        wcscat_s(logPath, L"wind_stylus.log");
+    }
+    wchar_t body[512]{};
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf_s(body, _TRUNCATE, fmt, args);
+    va_end(args);
+
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, logPath, L"a, ccs=UTF-8") == 0 && fp) {
+        fwprintf(fp, L"[%08lu] %ls\n", static_cast<unsigned long>(GetTickCount()), body);
+        fclose(fp);
+    }
 }
 
 void CursorManager::SetWindowClickThrough(HWND hwnd, bool clickThrough) noexcept {

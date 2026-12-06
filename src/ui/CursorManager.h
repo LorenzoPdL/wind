@@ -41,6 +41,26 @@ public:
 
     // True when the current Win32 mouse message was synthesized from pen/touch.
     static bool IsPenOrTouchMouseMessage() noexcept;
+    // True when the current Win32 mouse message was synthesized specifically
+    // from a Windows Ink pen (bit 0x80 clear distinguishes pen from touch).
+    static bool IsPenMouseMessage() noexcept;
+
+    // Suppresses Windows Ink press-and-hold right-click delay, flicks, and
+    // tap/barrel feedback rings on overlay windows that handle pen natively.
+    static constexpr UINT kWmTabletQuerySystemGestureStatus = 0x02CC;
+    static constexpr LRESULT kTabletDisableGestures =
+        0x00000001 | // TABLET_DISABLE_PRESSANDHOLD
+        0x00000008 | // TABLET_DISABLE_PENTAPFEEDBACK
+        0x00000010 | // TABLET_DISABLE_PENBARRELFEEDBACK
+        0x00000100 | // TABLET_DISABLE_TOUCHUIFORCEON
+        0x00008000 | // TABLET_DISABLE_TOUCHSWITCH
+        0x00010000 | // TABLET_DISABLE_FLICKS
+        0x00080000;  // TABLET_DISABLE_SMOOTHSCROLLING
+    static void DisableWindowsInkFeedback(HWND hwnd) noexcept;
+    static bool IsPenBarrelDown(const POINTER_PEN_INFO& penInfo) noexcept;
+    // No-op unless WIND_STYLUS_LOG=1 is set in the environment; appends
+    // timestamped pointer diagnostics to %TEMP%\wind_stylus.log when enabled.
+    static void StylusTrace(const wchar_t* fmt, ...) noexcept;
 
     // Toggles WS_EX_TRANSPARENT so dismissing DComp popups immediately become
     // click-through to Win32 hit-testing and WM_SETCURSOR on frame 0.

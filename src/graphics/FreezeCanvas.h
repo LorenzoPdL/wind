@@ -56,6 +56,8 @@ public:
     using KeyUpCallback = std::function<bool(UINT)>;
     using PointerDownCallback = std::function<void()>;
     using CursorRefreshCallback = std::function<void()>;
+    using PenHoldUpdateCallback = std::function<bool(POINT, bool)>;
+    using PenHoldLeaveCallback = std::function<bool()>;
 
     FreezeCanvas() = default;
     ~FreezeCanvas();
@@ -84,6 +86,12 @@ public:
     // Routes non-motion cursor refreshes (tool/size/pen transitions) through
     // AppController's Z-order WM_SETCURSOR resolver.
     void SetCursorRefreshCallback(CursorRefreshCallback cb);
+    // Forwards native Windows Ink pen updates to an active RadialMenu hold
+    // when the stylus flicks outside the disc or is implicitly captured here.
+    void SetPenHoldCallbacks(PenHoldUpdateCallback onUpdate, PenHoldLeaveCallback onLeave);
+    // Shares one authoritative barrel-button state across canvas & overlay UI
+    // so crossing between windows never desyncs press/release edges.
+    void SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept;
     // True while the ConfigPanel records a hotkey or a text field has focus:
     // in-freeze keyboard / mouse-button shortcuts are then not dispatched.
     void SetUiCapturingInput(bool capturing);
@@ -207,6 +215,7 @@ private:
     D2D1_POINT_2F PointerToCanvasPoint(const POINTER_INFO& info);
     float ExtractPenPressure(const POINTER_PEN_INFO& penInfo) const noexcept;
     void UpdatePenInvertedState(const POINTER_PEN_INFO& penInfo);
+    void HandlePenBarrelPress(UINT32 pointerId, const POINTER_PEN_INFO& penInfo);
     void ResetPenState(bool cancelStroke);
     bool HandlePointerMessage(UINT msg, WPARAM wParam);
 
@@ -241,6 +250,8 @@ private:
     KeyUpCallback onKeyUp_;
     PointerDownCallback onLeftDown_;
     CursorRefreshCallback onCursorRefresh_;
+    PenHoldUpdateCallback onPenHoldUpdate_;
+    PenHoldLeaveCallback onPenHoldLeave_;
     HWND hwnd_ = nullptr;
     HWND keyboardHwnd_ = nullptr;
     HWND previousForeground_ = nullptr;
@@ -277,6 +288,9 @@ private:
     bool penInvertedEraser_ = false;
     ToolType penPreInvertedTool_ = ToolType::Pen;
     bool penBarrelDown_ = false;
+    bool* sharedPenBarrelDown_ = nullptr;
+    bool& BarrelDown() noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
+    bool BarrelDown() const noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
     HANDLE cachedPenDevice_ = nullptr;
     RECT cachedPenDevRect_{};
     RECT cachedPenDispRect_{};

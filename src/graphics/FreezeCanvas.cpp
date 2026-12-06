@@ -144,40 +144,6 @@ float QueryPointerSpeedScale() {
     return kPointerSpeedTable[static_cast<size_t>(speed - 1)];
 }
 
-// Documented WM_TABLET_QUERYSYSTEMGESTURESTATUS flags to suppress Windows Ink
-// press-and-hold right-click delay, flicks, and tap feedback rings on the canvas.
-constexpr UINT kWmTabletQuerySystemGestureStatus = 0x02CC;
-constexpr LRESULT kTabletDisableCanvasGestures =
-    0x00000001 | // TABLET_DISABLE_PRESSANDHOLD
-    0x00000008 | // TABLET_DISABLE_PENTAPFEEDBACK
-    0x00000010 | // TABLET_DISABLE_PENBARRELFEEDBACK
-    0x00000100 | // TABLET_DISABLE_TOUCHUIFORCEON
-    0x00008000 | // TABLET_DISABLE_TOUCHSWITCH
-    0x00010000 | // TABLET_DISABLE_FLICKS
-    0x00080000;  // TABLET_DISABLE_SMOOTHSCROLLING
-
-void DisableWindowsInkFeedback(HWND hwnd) {
-    if (!hwnd) {
-        return;
-    }
-    constexpr FEEDBACK_TYPE kFeedbacks[] = {
-        FEEDBACK_PEN_BARRELVISUALIZATION,
-        FEEDBACK_PEN_TAP,
-        FEEDBACK_PEN_DOUBLETAP,
-        FEEDBACK_PEN_PRESSANDHOLD,
-        FEEDBACK_PEN_RIGHTTAP,
-        FEEDBACK_TOUCH_CONTACTVISUALIZATION,
-        FEEDBACK_TOUCH_TAP,
-        FEEDBACK_TOUCH_DOUBLETAP,
-        FEEDBACK_TOUCH_PRESSANDHOLD,
-        FEEDBACK_TOUCH_RIGHTTAP,
-    };
-    BOOL enabled = FALSE;
-    for (const FEEDBACK_TYPE fb : kFeedbacks) {
-        SetWindowFeedbackSetting(hwnd, fb, 0, sizeof(enabled), &enabled);
-    }
-}
-
 // Ctrl / Alt / Shift currently held, as MOD_CONTROL | MOD_ALT | MOD_SHIFT.
 UINT CurrentModifiers() {
     UINT mods = 0;
@@ -290,6 +256,15 @@ void FreezeCanvas::SetCursorRefreshCallback(CursorRefreshCallback cb) {
     onCursorRefresh_ = std::move(cb);
 }
 
+void FreezeCanvas::SetPenHoldCallbacks(PenHoldUpdateCallback onUpdate, PenHoldLeaveCallback onLeave) {
+    onPenHoldUpdate_ = std::move(onUpdate);
+    onPenHoldLeave_ = std::move(onLeave);
+}
+
+void FreezeCanvas::SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept {
+    sharedPenBarrelDown_ = sharedBarrelDown;
+}
+
 void FreezeCanvas::SetUiCapturingInput(bool capturing) {
     uiCapturingInput_ = capturing;
 }
@@ -331,6 +306,8 @@ void FreezeCanvas::Shutdown() {
     onKeyUp_ = nullptr;
     onLeftDown_ = nullptr;
     onCursorRefresh_ = nullptr;
+    onPenHoldUpdate_ = nullptr;
+    onPenHoldLeave_ = nullptr;
     uiCapturingInput_ = false;
     graphics_ = nullptr;
     hInstance_ = nullptr;
@@ -376,7 +353,7 @@ bool FreezeCanvas::EnsureWindow() {
         return false;
     }
     hwnd_ = hwnd;
-    DisableWindowsInkFeedback(hwnd_);
+    CursorManager::DisableWindowsInkFeedback(hwnd_);
     return true;
 }
 
@@ -1892,6 +1869,32 @@ void FreezeCanvas::UpdatePenInvertedState(const POINTER_PEN_INFO& penInfo) {
     }
 }
 
+void FreezeCanvas::HandlePenBarrelPress(UINT32 pointerId, const POINTER_PEN_INFO& penInfo) {
+    const bool inContact = (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+    CursorManager::StylusTrace(
+        L"Canvas BarrelPress id=%u inContact=%d isDrawing=%d activePen=%u pt=(%ld,%ld)",
+        pointerId, inContact ? 1 : 0, strokeEngine_.IsDrawing() ? 1 : 0, activePenId_,
+        penInfo.pointerInfo.ptPixelLocation.x, penInfo.pointerInfo.ptPixelLocation.y);
+    if (strokeEngine_.IsDrawing()) {
+        // Commit at lastPointerPos_ if the nib already lifted (inContact == 0)
+        // so we never shoot a stray line from the old stroke to a hovering tip.
+        const D2D1_POINT_2F pt = inContact ? PointerToCanvasPoint(penInfo.pointerInfo) : lastPointerPos_;
+        const float pressure = inContact ? ExtractPenPressure(penInfo) : -1.0f;
+        const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        lastPointerPos_ = pt;
+        activePenId_ = 0;
+        strokeEngine_.EndStroke(pt, shiftHeld, pressure, altHeld);
+        NotifyStateChanged();
+        if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+            RequestCursorRefresh();
+        }
+    }
+    if (!uiCapturingInput_) {
+        InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::PenBarrel(pointerId));
+    }
+}
+
 void FreezeCanvas::ResetPenState(bool cancelStroke) {
     if (cancelStroke && activePenId_ != 0 && strokeEngine_.IsDrawing()) {
         strokeEngine_.CancelActiveStroke();
@@ -1899,7 +1902,7 @@ void FreezeCanvas::ResetPenState(bool cancelStroke) {
     activePenId_ = 0;
     penInRange_ = false;
     penCursorSuppressed_ = false;
-    penBarrelDown_ = false;
+    BarrelDown() = false;
     if (penInvertedEraser_) {
         penInvertedEraser_ = false;
         strokeEngine_.SetTool(penPreInvertedTool_);
@@ -1940,6 +1943,24 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         EnforceCanvasCursor();
         POINTER_PEN_INFO penInfo{};
         if (active_ && GetPointerPenInfo(pointerId, &penInfo)) {
+            const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
+            const bool secondBtnDown =
+                penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
+            CursorManager::StylusTrace(
+                L"Canvas ENTER id=%u barrel=%d prev=%d penFlags=0x%X ptrFlags=0x%X btnChg=%d",
+                pointerId, barrelNow ? 1 : 0, BarrelDown() ? 1 : 0, penInfo.penFlags,
+                penInfo.pointerInfo.pointerFlags, static_cast<int>(penInfo.pointerInfo.ButtonChangeType));
+            if (const PenHoldUpdateCallback onPenHoldUpdate = onPenHoldUpdate_;
+                onPenHoldUpdate && onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow)) {
+                BarrelDown() = barrelNow;
+                return true;
+            }
+            const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+            BarrelDown() = barrelNow;
+            if (barrelEdge) {
+                HandlePenBarrelPress(pointerId, penInfo);
+                return true;
+            }
             UpdatePenInvertedState(penInfo);
             const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
             lastPointerPos_ = pt;
@@ -1949,6 +1970,9 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
     }
 
     case WM_POINTERLEAVE: {
+        const bool stillInRange = IS_POINTER_INRANGE_WPARAM(wParam) != 0;
+        CursorManager::StylusTrace(L"Canvas LEAVE id=%u stillInRange=%d prevBarrel=%d",
+                                   pointerId, stillInRange ? 1 : 0, BarrelDown() ? 1 : 0);
         if (activePenId_ == pointerId && strokeEngine_.IsDrawing()) {
             activePenId_ = 0;
             strokeEngine_.EndStroke(lastPointerPos_, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
@@ -1957,7 +1981,12 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         penInRange_ = false;
         penCursorSuppressed_ = true; // let the next real mouse move wake the OS cursor
         speedHook_.SetPenActive(false);
-        penBarrelDown_ = false;
+        if (!stillInRange) {
+            BarrelDown() = false;
+            if (const PenHoldLeaveCallback onPenHoldLeave = onPenHoldLeave_) {
+                onPenHoldLeave();
+            }
+        }
         if (penInvertedEraser_) {
             penInvertedEraser_ = false;
             strokeEngine_.SetTool(penPreInvertedTool_);
@@ -1992,17 +2021,26 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         EndScaledCursor(/*warpCursor=*/false);
         EnforceCanvasCursor(); // see WM_POINTERENTER
 
-        const bool barrelNow = (penInfo.penFlags & PEN_FLAG_BARREL) != 0;
+        const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
         const bool secondBtnDown = penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
-        if (barrelNow || secondBtnDown) {
-            penBarrelDown_ = true;
-            if (strokeEngine_.IsDrawing()) {
-                activePenId_ = 0;
-                strokeEngine_.CancelActiveStroke();
-                NotifyStateChanged();
-            } else if (!uiCapturingInput_) {
-                InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::TapOnly());
-            }
+        CursorManager::StylusTrace(
+            L"Canvas DOWN id=%u barrel=%d prev=%d penFlags=0x%X ptrFlags=0x%X btnChg=%d",
+            pointerId, barrelNow ? 1 : 0, BarrelDown() ? 1 : 0, penInfo.penFlags,
+            penInfo.pointerInfo.pointerFlags, static_cast<int>(penInfo.pointerInfo.ButtonChangeType));
+        if (const PenHoldUpdateCallback onPenHoldUpdate = onPenHoldUpdate_;
+            onPenHoldUpdate && onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow)) {
+            BarrelDown() = barrelNow;
+            return true;
+        }
+        const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+        BarrelDown() = barrelNow;
+        if (barrelEdge) {
+            HandlePenBarrelPress(pointerId, penInfo);
+            return true;
+        }
+        if (barrelNow) {
+            // Barrel was already held before touching down (e.g. tap while
+            // dismissing): swallow so the tip does not start an unintended stroke.
             return true;
         }
 
@@ -2016,7 +2054,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
         lastPointerPos_ = pt;
-        strokeEngine_.BeginStroke(pt, shiftHeld, pressure, altHeld);
+        strokeEngine_.BeginStroke(pt, shiftHeld, pressure, altHeld, /*isStylus=*/true);
         return true;
     }
 
@@ -2038,30 +2076,56 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         }
         EnforceCanvasCursor(); // see WM_POINTERENTER
 
-        const bool barrelNow = (penInfo.penFlags & PEN_FLAG_BARREL) != 0;
-        const bool barrelEdge =
-            (barrelNow && !penBarrelDown_) || penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
-        penBarrelDown_ = barrelNow;
+        const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
+        const bool secondBtnDown = penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
+        if (barrelNow != BarrelDown() || secondBtnDown) {
+            CursorManager::StylusTrace(
+                L"Canvas UPDATE(barrel) id=%u barrel=%d prev=%d penFlags=0x%X ptrFlags=0x%X btnChg=%d",
+                pointerId, barrelNow ? 1 : 0, BarrelDown() ? 1 : 0, penInfo.penFlags,
+                penInfo.pointerInfo.pointerFlags, static_cast<int>(penInfo.pointerInfo.ButtonChangeType));
+        }
+        if (const PenHoldUpdateCallback onPenHoldUpdate = onPenHoldUpdate_;
+            onPenHoldUpdate && onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow)) {
+            BarrelDown() = barrelNow;
+            return true;
+        }
+        const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+        BarrelDown() = barrelNow;
         if (barrelEdge) {
-            if (strokeEngine_.IsDrawing()) {
-                activePenId_ = 0;
-                strokeEngine_.CancelActiveStroke();
-                NotifyStateChanged();
-            } else if (!uiCapturingInput_) {
-                InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::TapOnly());
-            }
+            HandlePenBarrelPress(pointerId, penInfo);
             return true;
         }
 
         if (activePenId_ == pointerId && strokeEngine_.IsDrawing()) {
+            const bool inContact = (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
             const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (!inContact) {
+                // Nib already lifted without a preceding WM_POINTERUP: end the
+                // stroke at the last contact position instead of shooting a
+                // line to the hovering tip.
+                CursorManager::StylusTrace(
+                    L"Canvas UPDATE(!inContact while drawing) id=%u -> EndStroke at lastPos", pointerId);
+                activePenId_ = 0;
+                strokeEngine_.EndStroke(lastPointerPos_, shiftHeld, -1.0f, altHeld);
+                NotifyStateChanged();
+                if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+                    RequestCursorRefresh();
+                }
+                const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
+                lastPointerPos_ = pt;
+                strokeEngine_.UpdateCursor(pt, true, altHeld);
+                return true;
+            }
             UINT32 count = std::min<UINT32>(std::max<UINT32>(penInfo.pointerInfo.historyCount, 1u), 64u);
             std::array<POINTER_PEN_INFO, 64> history{};
             if (count > 1 && GetPointerPenInfoHistory(pointerId, &count, history.data()) && count > 0) {
                 // Windows returns history newest-first (index 0); replay oldest -> newest.
                 for (UINT32 i = count; i > 0; --i) {
                     const POINTER_PEN_INFO& sample = history[i - 1];
+                    if ((sample.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) == 0) {
+                        continue;
+                    }
                     const D2D1_POINT_2F pt = PointerToCanvasPoint(sample.pointerInfo);
                     lastPointerPos_ = pt;
                     strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(sample), altHeld);
@@ -2087,13 +2151,23 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
     }
 
     case WM_POINTERUP: {
-        penBarrelDown_ = false;
+        POINTER_PEN_INFO penInfo{};
+        const bool gotInfo = GetPointerPenInfo(pointerId, &penInfo) != FALSE;
+        const bool barrelNow = gotInfo ? CursorManager::IsPenBarrelDown(penInfo) : false;
+        CursorManager::StylusTrace(L"Canvas UP id=%u got=%d barrel=%d prev=%d",
+                                   pointerId, gotInfo ? 1 : 0, barrelNow ? 1 : 0, BarrelDown() ? 1 : 0);
+        BarrelDown() = barrelNow;
         if (!active_) {
             activePenId_ = 0;
             return true;
         }
-        POINTER_PEN_INFO penInfo{};
-        const bool gotInfo = GetPointerPenInfo(pointerId, &penInfo) != FALSE;
+        if (const PenHoldUpdateCallback onPenHoldUpdate = onPenHoldUpdate_) {
+            const POINT screenPt = gotInfo ? penInfo.pointerInfo.ptPixelLocation : CurrentPointerScreenPos();
+            if (onPenHoldUpdate(screenPt, barrelNow)) {
+                activePenId_ = 0;
+                return true;
+            }
+        }
         if (activePenId_ == pointerId && strokeEngine_.IsDrawing()) {
             const D2D1_POINT_2F pt = gotInfo ? PointerToCanvasPoint(penInfo.pointerInfo) : lastPointerPos_;
             const float pressure = gotInfo ? ExtractPenPressure(penInfo) : -1.0f;
@@ -2114,12 +2188,17 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
     }
 
     case WM_POINTERCAPTURECHANGED:
+        CursorManager::StylusTrace(L"Canvas CAPTURECHANGED id=%u activePen=%u isDrawing=%d",
+                                   pointerId, activePenId_, strokeEngine_.IsDrawing() ? 1 : 0);
         if (activePenId_ == pointerId) {
             activePenId_ = 0;
             if (strokeEngine_.IsDrawing()) {
                 strokeEngine_.CancelActiveStroke();
                 NotifyStateChanged();
             }
+        }
+        if (const PenHoldLeaveCallback onPenHoldLeave = onPenHoldLeave_) {
+            onPenHoldLeave();
         }
         return true;
 
@@ -2715,8 +2794,11 @@ void FreezeCanvas::InvokeRadialMenu(POINT screenPt, RadialTrigger trigger) {
 
 LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-    case kWmTabletQuerySystemGestureStatus:
-        return kTabletDisableCanvasGestures;
+    case CursorManager::kWmTabletQuerySystemGestureStatus:
+        return CursorManager::kTabletDisableGestures;
+
+    case WM_POINTERACTIVATE:
+        return PA_NOACTIVATE;
 
     case WM_POINTERENTER:
     case WM_POINTERLEAVE:
@@ -2730,7 +2812,11 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_LBUTTONDOWN:
-        if (activePenId_ != 0 || (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
+        CursorManager::StylusTrace(L"Canvas LBUTTONDOWN extra=0x%08lX activePen=%u penInRange=%d",
+                                   static_cast<unsigned long>(GetMessageExtraInfo()), activePenId_,
+                                   penInRange_ ? 1 : 0);
+        if (activePenId_ != 0 || CursorManager::IsPenMouseMessage() ||
+            (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
             return 0; // already handled natively via WM_POINTER*
         }
         if (!CursorManager::IsPenOrTouchMouseMessage()) {
@@ -2787,7 +2873,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break; // DefWindowProc performs the required raw input cleanup
 
     case WM_MOUSEMOVE:
-        if (activePenId_ != 0 || (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
+        if (activePenId_ != 0 || CursorManager::IsPenMouseMessage() ||
+            (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
             return 0;
         }
         if (!CursorManager::IsPenOrTouchMouseMessage()) {
@@ -2854,7 +2941,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_LBUTTONUP: {
-        if (activePenId_ != 0 || (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
+        if (activePenId_ != 0 || CursorManager::IsPenMouseMessage() ||
+            (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
             return 0;
         }
         // Commit the stroke BEFORE ReleaseCapture(), because ReleaseCapture()
@@ -2895,6 +2983,13 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_RBUTTONDOWN:
+        CursorManager::StylusTrace(L"Canvas RBUTTONDOWN extra=0x%08lX activePen=%u penInRange=%d",
+                                   static_cast<unsigned long>(GetMessageExtraInfo()), activePenId_,
+                                   penInRange_ ? 1 : 0);
+        if (activePenId_ != 0 || CursorManager::IsPenMouseMessage() ||
+            (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
+            return 0; // Windows Ink pen barrel / press-and-hold handled via WM_POINTER*
+        }
         if (active_) {
             // Pressing RMB mid-stroke cancels the in-progress stroke cleanly
             // instead of running any right-click shortcut.
@@ -2929,6 +3024,10 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_RBUTTONUP:
+        if (activePenId_ != 0 || CursorManager::IsPenMouseMessage() ||
+            (penInRange_ && CursorManager::IsPenOrTouchMouseMessage())) {
+            return 0;
+        }
         if ((swallowedButtonUps_ & ButtonBit(MouseBindButton::Right)) != 0) {
             swallowedButtonUps_ &= ~ButtonBit(MouseBindButton::Right);
             return 0;

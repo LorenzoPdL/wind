@@ -91,7 +91,7 @@ public:
     uint64_t GetPresentCount() const;
 
 private:
-    static constexpr size_t kControlCount = 83;
+    static constexpr size_t kControlCount = 85;
     static constexpr size_t kTabCount = 5;
     static constexpr size_t kHotkeyActionCount = 7;
     static constexpr size_t kHotkeySlotCount = kHotkeyActionCount * 2; // Primary + Secondary per action
@@ -243,6 +243,7 @@ private:
     CaptureAffinity captureAffinity_; // showUiInCapture applied to hwnd_
     int editSlot_ = 0;
     size_t activeTab_ = 0;
+    size_t smoothSource_ = 0; // 0 = Mouse, 1 = Stylus
     size_t presetTool_ = 0;
     float hue_ = 0.0f;
     float sat_ = 0.0f;

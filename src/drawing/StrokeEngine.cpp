@@ -158,9 +158,11 @@ bool IsBoxShapeTool(ToolType tool) noexcept
     return tool == ToolType::Rectangle || tool == ToolType::Ellipse;
 }
 
-bool IsSmoothingActive(const AppConfig& config) noexcept
+bool IsSmoothingActive(const AppConfig& config, bool isStylus) noexcept
 {
-    return config.smoothingEnabled && config.smoothingStrength > kSmoothingOffStrength;
+    const bool enabled = isStylus ? config.stylusSmoothingEnabled : config.smoothingEnabled;
+    const float strength = isStylus ? config.stylusSmoothingStrength : config.smoothingStrength;
+    return enabled && strength > kSmoothingOffStrength;
 }
 
 constexpr D2D1_COLOR_F WithAlpha(D2D1_COLOR_F c, float a) noexcept
@@ -2097,7 +2099,8 @@ const AppConfig& StrokeEngine::GetConfig() const noexcept
 // Pointer ingestion (records only; never renders)
 // ============================================================================
 
-void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure, bool altHeld)
+void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure, bool altHeld,
+                               bool isStylus)
 {
     if (!IsFinitePoint(pt)) {
         return; // a NaN / inf sample would poison bounds, dirty rects and hit tests
@@ -2132,7 +2135,7 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
         return;
     }
 
-    const bool smoothing = IsSmoothingActive(config_);
+    const bool smoothing = IsSmoothingActive(config_, isStylus);
     const bool usePressure = IsFreehandTool(tool) && config_.penPressureEnabled && pressure >= 0.0f;
 
     // Latch the full style onto the stroke: undo / replay never consult config_.
@@ -2174,7 +2177,7 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
     // Freehand capture filter for this stroke. The eraser never lags: it must
     // stay exactly under its cursor ring, so it gets no EMA stabilizer.
     if (smoothing) {
-        const float t = config_.smoothingStrength;
+        const float t = isStylus ? config_.stylusSmoothingStrength : config_.smoothingStrength;
         minPointSpacing_ = (kSmoothSpacingMinDip + (kSmoothSpacingMaxDip - kSmoothSpacingMinDip) * t) * dpiScale_;
         emaAlpha_ = (t > kEmaMinStrength && tool != ToolType::Eraser) ? 1.0f - kEmaStrengthWeight * t : 1.0f;
     } else {

@@ -44,6 +44,11 @@ struct ToolboxCallbacks {
     std::function<void(const AppConfig&)> onConfigChanged;
     std::function<void(const AppConfig&)> onConfigCommitted;
     std::function<void()> onCursorRefresh;
+    // Forwards native Windows Ink pen updates to an active RadialMenu hold if
+    // the user flicks over the dock.
+    std::function<bool(POINT, bool)> onPenHoldUpdate;
+    std::function<bool()> onPenHoldLeave;
+    bool* sharedPenBarrelDown = nullptr;
 };
 
 // Floating two-row drawing bar pinned to the top-center of the frozen monitor.

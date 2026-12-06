@@ -105,19 +105,22 @@ inline bool operator!=(const ActionBinding& a, const ActionBinding& b) noexcept 
     return !(a == b);
 }
 
-// Identifies which key or mouse button opened the cursor radial menu so
-// hold-to-flick tracks the matching release cleanly.
+// Identifies which key, mouse button, or stylus barrel opened the cursor radial
+// menu so hold-to-flick tracks the matching release cleanly.
 struct RadialTrigger {
-    enum class Kind { TapOnly = 0, MouseButton = 1, Key = 2 };
+    enum class Kind { TapOnly = 0, MouseButton = 1, Key = 2, PenBarrel = 3 };
     Kind kind = Kind::TapOnly;
-    UINT code = 0; // MouseBindButton value for MouseButton, virtual-key code for Key
+    UINT code = 0; // MouseBindButton for MouseButton, vk for Key, pointerId for PenBarrel
 
     static constexpr RadialTrigger TapOnly() noexcept { return RadialTrigger{ Kind::TapOnly, 0 }; }
     static constexpr RadialTrigger Mouse(MouseBindButton btn) noexcept {
         return RadialTrigger{ Kind::MouseButton, static_cast<UINT>(btn) };
     }
     static constexpr RadialTrigger Key(UINT vk) noexcept { return RadialTrigger{ Kind::Key, vk }; }
-    bool IsHold() const noexcept { return kind != Kind::TapOnly && code != 0; }
+    static constexpr RadialTrigger PenBarrel(UINT32 pointerId) noexcept {
+        return RadialTrigger{ Kind::PenBarrel, pointerId };
+    }
+    bool IsHold() const noexcept { return kind != Kind::TapOnly && (kind == Kind::PenBarrel || code != 0); }
 };
 
 // Human-readable display label (e.g. "Alt + `", "Ctrl + Z", "Right Click", "Mouse 4", "Unbound").
@@ -130,8 +133,10 @@ std::wstring FormatActionBinding(const ActionBinding& binding);
 // key=value lines in %APPDATA%\WindFreezeDraw\config.ini with zero dependencies.
 struct AppConfig {
     // --- Brush & Smoothing ---
-    bool smoothingEnabled = true;
+    bool smoothingEnabled = true;             // Mouse stroke smoothing
     float smoothingStrength = 0.50f;          // 0.0 (crisp/raw) .. 1.0 (silky stabilized)
+    bool stylusSmoothingEnabled = false;      // Stylus (Windows Ink) stroke smoothing
+    float stylusSmoothingStrength = 0.25f;    // 0.0 (crisp/raw) .. 1.0 (silky stabilized)
     float drawingSensitivity = 1.00f;         // 0.15x .. 2.50x cursor/mouse speed multiplier
     bool sensitivityAlwaysWhileFrozen = false;// false = only while drawing; true = always while frozen
     bool eraserWholeStroke = false;           // false = partial pixel erase; true = erase full trace on touch
@@ -189,6 +194,8 @@ struct AppConfig {
     void Sanitize() noexcept {
         const AppConfig defaults{};
         smoothingStrength = ClampSetting(smoothingStrength, 0.0f, 1.0f, defaults.smoothingStrength);
+        stylusSmoothingStrength =
+            ClampSetting(stylusSmoothingStrength, 0.0f, 1.0f, defaults.stylusSmoothingStrength);
         drawingSensitivity = ClampSetting(drawingSensitivity, 0.15f, 2.50f, defaults.drawingSensitivity);
         highlighterOpacity = ClampSetting(highlighterOpacity, 0.15f, 0.75f, defaults.highlighterOpacity);
 
@@ -244,6 +251,8 @@ inline bool FloatNearlyEqual(float a, float b) noexcept {
 inline bool operator==(const AppConfig& a, const AppConfig& b) noexcept {
     if (a.smoothingEnabled != b.smoothingEnabled ||
         !FloatNearlyEqual(a.smoothingStrength, b.smoothingStrength) ||
+        a.stylusSmoothingEnabled != b.stylusSmoothingEnabled ||
+        !FloatNearlyEqual(a.stylusSmoothingStrength, b.stylusSmoothingStrength) ||
         !FloatNearlyEqual(a.drawingSensitivity, b.drawingSensitivity) ||
         a.sensitivityAlwaysWhileFrozen != b.sensitivityAlwaysWhileFrozen ||
         a.eraserWholeStroke != b.eraserWholeStroke ||
