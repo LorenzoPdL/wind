@@ -1869,6 +1869,28 @@ void FreezeCanvas::UpdatePenInvertedState(const POINTER_PEN_INFO& penInfo) {
     }
 }
 
+void FreezeCanvas::HandlePenBarrelPress(UINT32 pointerId, const POINTER_PEN_INFO& penInfo) {
+    if (strokeEngine_.IsDrawing()) {
+        // Commit rather than cancel: on a stylus, pressing the barrel button
+        // right as a short stroke finishes often overlaps the final contact
+        // frames before WM_POINTERUP.
+        const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
+        const float pressure = ExtractPenPressure(penInfo);
+        const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        lastPointerPos_ = pt;
+        activePenId_ = 0;
+        strokeEngine_.EndStroke(pt, shiftHeld, pressure, altHeld);
+        NotifyStateChanged();
+        if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+            RequestCursorRefresh();
+        }
+    }
+    if (!uiCapturingInput_) {
+        InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::PenBarrel(pointerId));
+    }
+}
+
 void FreezeCanvas::ResetPenState(bool cancelStroke) {
     if (cancelStroke && activePenId_ != 0 && strokeEngine_.IsDrawing()) {
         strokeEngine_.CancelActiveStroke();
@@ -1932,13 +1954,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
             const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
             BarrelDown() = barrelNow;
             if (barrelEdge) {
-                if (strokeEngine_.IsDrawing()) {
-                    activePenId_ = 0;
-                    strokeEngine_.CancelActiveStroke();
-                    NotifyStateChanged();
-                } else if (!uiCapturingInput_) {
-                    InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::PenBarrel(pointerId));
-                }
+                HandlePenBarrelPress(pointerId, penInfo);
                 return true;
             }
             UpdatePenInvertedState(penInfo);
@@ -2015,13 +2031,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
         BarrelDown() = barrelNow;
         if (barrelEdge) {
-            if (strokeEngine_.IsDrawing()) {
-                activePenId_ = 0;
-                strokeEngine_.CancelActiveStroke();
-                NotifyStateChanged();
-            } else if (!uiCapturingInput_) {
-                InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::PenBarrel(pointerId));
-            }
+            HandlePenBarrelPress(pointerId, penInfo);
             return true;
         }
         if (barrelNow) {
@@ -2078,13 +2088,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
         BarrelDown() = barrelNow;
         if (barrelEdge) {
-            if (strokeEngine_.IsDrawing()) {
-                activePenId_ = 0;
-                strokeEngine_.CancelActiveStroke();
-                NotifyStateChanged();
-            } else if (!uiCapturingInput_) {
-                InvokeRadialMenu(penInfo.pointerInfo.ptPixelLocation, RadialTrigger::PenBarrel(pointerId));
-            }
+            HandlePenBarrelPress(pointerId, penInfo);
             return true;
         }
 

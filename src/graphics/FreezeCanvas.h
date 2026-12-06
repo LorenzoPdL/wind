@@ -215,6 +215,7 @@ private:
     D2D1_POINT_2F PointerToCanvasPoint(const POINTER_INFO& info);
     float ExtractPenPressure(const POINTER_PEN_INFO& penInfo) const noexcept;
     void UpdatePenInvertedState(const POINTER_PEN_INFO& penInfo);
+    void HandlePenBarrelPress(UINT32 pointerId, const POINTER_PEN_INFO& penInfo);
     void ResetPenState(bool cancelStroke);
     bool HandlePointerMessage(UINT msg, WPARAM wParam);
 
