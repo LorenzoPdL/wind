@@ -29,6 +29,12 @@ struct ToolboxCallbacks {
     std::function<void()> onUndo;
     std::function<void()> onRedo;
     std::function<void()> onClear;
+    // Lasso Row 2 actions.
+    std::function<void()> onDuplicateSelection;
+    std::function<void()> onCopySelection;
+    std::function<void()> onPasteSelection;
+    std::function<void()> onDeleteSelection;
+    std::function<void()> onSelectAll;
     std::function<void()> onToggleConfig; // Settings (slider.horizontal.3) button
     std::function<void()> onClose;
     // Contextual Row 2 edits (toggles, opacity pill, scroll-wheel size tweaks).
@@ -53,7 +59,7 @@ struct ToolboxCallbacks {
 //   DWM via DirectComposition, so they cost no presents and no CPU frames.
 // * macOS Liquid Glass HUD: one continuous-squircle shell (16 DIP corners) of
 //   fixed width holding two rows.
-//     Row 1 (44 DIP): 7 tools | 4 global actions, uniform 34 x 34 DIP squircles.
+//     Row 1 (44 DIP): 8 tools | 5 global actions, uniform 34 x 34 DIP squircles.
 //     Row 2 (42 DIP): contextual controls for the active tool (swatches, size
 //       dots, style toggles, live readouts), 32 x 32 DIP squircle chips,
 //       centred; size controls and readouts respond to the mouse wheel.
@@ -102,8 +108,8 @@ public:
     bool ContainsScreenPoint(POINT screenPt) const;
 
 private:
-    // Tools: Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Eraser (ToolType order).
-    static constexpr size_t kToolCount = 7;
+    // Tools: Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Eraser, Lasso (ToolType order).
+    static constexpr size_t kToolCount = 8;
     static constexpr size_t kSizeCount = 3;
     // Actions: Undo, Redo, Clear, Settings, Close.
     static constexpr size_t kActionCount = 5;
@@ -112,9 +118,11 @@ private:
     static constexpr size_t kMaxRow2Controls = kColorPaletteCount + 3 + kSizeCount;
     static constexpr size_t kMaxControls = kRow1Count + kMaxRow2Controls;
     static constexpr size_t kMaxRow2Dividers = 2;
-    // 7 tools + 5 actions + smoothing, dashed, double arrow, fill square,
-    // fill circle, rounded corners, whole-stroke eraser.
-    static constexpr size_t kIconCount = kToolCount + kActionCount + 7;
+    // Lasso Row 2: Clone, Copy, Paste, Delete, Select All.
+    static constexpr size_t kSelectionActionCount = 5;
+    // 8 tools + 5 actions + smoothing, dashed, double arrow, fill square,
+    // fill circle, rounded corners, whole-stroke eraser + the Lasso actions.
+    static constexpr size_t kIconCount = kToolCount + kActionCount + 7 + kSelectionActionCount;
     static_assert(kToolCount == kToolTypeCount, "one toolbox button per ToolType");
 
     enum class ControlKind : uint8_t {
@@ -125,6 +133,16 @@ private:
         Toggle,      // id = ToggleKind
         SizeReadout, // live "6 px" pill (wheel only)
         OpacityPill, // live "35%" pill (click cycles, wheel adjusts)
+        SelectionReadout, // live "3 items" pill (display only)
+        SelectionAction,  // id = SelectionActionKind
+    };
+
+    enum class SelectionActionKind : uint8_t {
+        Duplicate,
+        Copy,
+        Paste,
+        Delete,
+        SelectAll,
     };
 
     enum class ToggleKind : uint8_t {

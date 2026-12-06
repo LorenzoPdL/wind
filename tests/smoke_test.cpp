@@ -6,9 +6,12 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -90,6 +93,21 @@ const char* CaptureMethodName(wind::CaptureMethod method)
 unsigned long long ToULL(uint64_t value)
 {
     return static_cast<unsigned long long>(value);
+}
+
+// Simulates a mouse drag on the canvas window: down, moves along the path, up.
+void MouseDrag(HWND hwnd, const std::vector<POINT>& path, WPARAM keys = 0)
+{
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | keys, MAKELPARAM(path.front().x, path.front().y));
+    for (size_t i = 1; i < path.size(); ++i) {
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON | keys, MAKELPARAM(path[i].x, path[i].y));
+    }
+    SendMessageW(hwnd, WM_LBUTTONUP, keys, MAKELPARAM(path.back().x, path.back().y));
+}
+
+void MouseClick(HWND hwnd, int x, int y, WPARAM keys = 0)
+{
+    MouseDrag(hwnd, { POINT{ x, y } }, keys);
 }
 
 void PrintRect(const char* label, const RECT& rect)
@@ -511,6 +529,230 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
     CHECK(canvas.ClearAll());
     CHECK(canvas.GetStrokeCount() == 0);
 
+    Section("FreezeCanvas Lasso: loop, click, Shift-toggle, Select All, Esc");
+    {
+        // Two strokes close together (A, B) and one far away (C).
+        canvas.SetTool(wind::ToolType::Pen);
+        MouseDrag(hwnd, { { 100, 100 }, { 150, 100 }, { 200, 100 } });
+        MouseDrag(hwnd, { { 100, 160 }, { 150, 160 }, { 200, 160 } });
+        MouseDrag(hwnd, { { 600, 500 }, { 650, 500 }, { 700, 500 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        canvas.SetTool(wind::ToolType::Lasso);
+        CHECK(canvas.GetToolState().tool == wind::ToolType::Lasso);
+        CHECK(canvas.GetToolState().selectedCount == 0);
+        MouseDrag(hwnd, { { 80, 80 }, { 220, 80 }, { 220, 180 }, { 80, 180 }, { 80, 82 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.HasSelection());
+        CHECK(canvas.GetToolState().selectedCount == 2);
+
+        // A plain click replaces the selection; Shift+click toggles membership.
+        MouseClick(hwnd, 650, 500);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseClick(hwnd, 150, 100, MK_SHIFT);
+        CHECK(canvas.GetToolState().selectedCount == 2);
+        MouseClick(hwnd, 150, 100, MK_SHIFT);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseClick(hwnd, 400, 330); // empty canvas
+        CHECK(!canvas.HasSelection());
+
+        CHECK(canvas.SelectAllStrokes());
+        CHECK(canvas.GetToolState().selectedCount == 3);
+
+        // Esc clears the selection first; only a second Esc dismisses.
+        const int dismissalsBeforeEsc = g_dismissCount;
+        SendMessageW(keyboardHwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK(!canvas.HasSelection());
+        CHECK(g_dismissCount == dismissalsBeforeEsc);
+
+        // Switching away from the Lasso drops the selection.
+        CHECK(canvas.SelectAllStrokes());
+        canvas.SetTool(wind::ToolType::Pen);
+        CHECK(!canvas.HasSelection());
+        canvas.SetTool(wind::ToolType::Lasso);
+        canvas.FlushPendingRender(false);
+        CHECK(!canvas.HasPendingRender());
+    }
+
+    Section("FreezeCanvas Lasso: move drag + Undo/Redo");
+    {
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseDrag(hwnd, { { 150, 100 }, { 160, 110 }, { 175, 125 }, { 190, 130 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.GetToolState().selectedCount == 1); // moved group stays selected
+        CHECK(canvas.GetToolState().canUndo);
+        MouseClick(hwnd, 400, 330);
+        MouseClick(hwnd, 150, 100); // A no longer lives there
+        CHECK(!canvas.HasSelection());
+        MouseClick(hwnd, 190, 130);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+
+        CHECK(canvas.Undo());
+        CHECK(!canvas.HasSelection()); // history steps drop the selection
+        MouseClick(hwnd, 190, 130);
+        CHECK(!canvas.HasSelection());
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.Redo());
+        MouseClick(hwnd, 190, 130);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetToolState().canRedo);
+    }
+
+    Section("FreezeCanvas Lasso: Duplicate + Undo/Redo");
+    {
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.DuplicateSelection());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.GetToolState().selectedCount == 1); // the copy is selected
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: Copy / Cut / Paste + Undo/Redo");
+    {
+        CHECK(!canvas.CopySelection()); // nothing selected
+        MouseClick(hwnd, 650, 500);
+        CHECK(canvas.CopySelection());
+        CHECK(canvas.GetToolState().hasClipboard);
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.CutSelection());
+        CHECK(canvas.GetStrokeCount() == 2);
+        CHECK(!canvas.HasSelection());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        canvas.SetTool(wind::ToolType::Pen);
+        CHECK(canvas.PasteSelection(false));
+        CHECK(canvas.GetToolState().tool == wind::ToolType::Lasso); // paste switches tools
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.PasteSelection(false));
+        CHECK(canvas.GetStrokeCount() == 5);
+        CHECK(canvas.Undo());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: Delete (button + Del key) + Undo/Redo");
+    {
+        CHECK(canvas.SelectAllStrokes());
+        CHECK(canvas.DeleteSelection());
+        CHECK(canvas.GetStrokeCount() == 0);
+        CHECK(!canvas.HasSelection());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 0);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        MouseClick(hwnd, 650, 500);
+        SendMessageW(keyboardHwnd, WM_KEYDOWN, VK_DELETE, 0);
+        CHECK(canvas.GetStrokeCount() == 2);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: idle after edits (zero continuous redraws)");
+    {
+        CHECK(canvas.SelectAllStrokes());
+        canvas.FlushPendingRender(false);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(150);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+        CHECK(canvas.ClearSelection());
+        CHECK(!canvas.ClearSelection()); // second clear is a no-op
+        CHECK(canvas.ClearAll());
+        CHECK(canvas.GetStrokeCount() == 0);
+        canvas.SetTool(wind::ToolType::Pen);
+    }
+
+    // Regression: a lasso move inside the bounds of the loop drawn so far
+    // (the second half of every loop) queued no dirty rect, so the canvas froze
+    // until the pointer left those bounds or the button was released.
+    Section("FreezeCanvas Lasso: inward loop moves present every frame (no freeze)");
+    {
+        canvas.SetTool(wind::ToolType::Lasso);
+        canvas.FlushPendingRender(false);
+        const auto move = [hwnd](POINT p) { SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y)); };
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(300, 300));
+        for (const POINT p : { POINT{ 520, 300 }, POINT{ 520, 520 }, POINT{ 300, 520 } }) {
+            move(p);
+            canvas.FlushPendingRender(false);
+        }
+        int frozen = 0;
+        for (const POINT p : { POINT{ 310, 505 }, POINT{ 330, 480 }, POINT{ 360, 450 }, POINT{ 400, 410 },
+                               POINT{ 430, 380 }, POINT{ 470, 340 }, POINT{ 500, 320 } }) {
+            move(p);
+            const uint64_t before = canvas.GetPresentCount();
+            const bool queued = canvas.HasPendingRender();
+            CHECK(canvas.FlushPendingRender(false));
+            frozen += (queued && canvas.GetPresentCount() == before + 1) ? 0 : 1;
+        }
+        CHECK(frozen == 0);
+        move(POINT{ 500, 320 }); // a repeated sample changes nothing
+        CHECK(!canvas.HasPendingRender());
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(500, 320));
+        canvas.FlushPendingRender(false);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(100);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+    }
+
+    Section("FreezeCanvas Lasso: multi-stroke move drag presents every frame, idle when still");
+    {
+        canvas.SetTool(wind::ToolType::Pen);
+        for (int i = 0; i < 6; ++i) {
+            const int x = 200 + i * 40;
+            MouseDrag(hwnd, { { x, 200 }, { x + 20, 260 }, { x + 35, 215 }, { x + 50, 280 } });
+        }
+        canvas.SetTool(wind::ToolType::Lasso);
+        CHECK(canvas.SelectAllStrokes());
+        canvas.FlushPendingRender(false);
+        const size_t strokes = canvas.GetStrokeCount();
+        CHECK(strokes == 6);
+
+        const POINT start{ 320, 240 };
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(start.x, start.y));
+        int frozen = 0;
+        POINT p = start;
+        for (int k = 1; k <= 12; ++k) {
+            p = POINT{ start.x + 20 * k, start.y + 9 * k };
+            SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+            const uint64_t before = canvas.GetPresentCount();
+            const bool queued = canvas.HasPendingRender();
+            CHECK(canvas.FlushPendingRender(false));
+            frozen += (queued && canvas.GetPresentCount() == before + 1) ? 0 : 1;
+        }
+        CHECK(frozen == 0);
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+        CHECK(!canvas.HasPendingRender()); // holding still: zero redraws mid-drag
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == strokes);
+        CHECK(canvas.GetToolState().selectedCount == strokes);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(100);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+        CHECK(canvas.Undo());
+        CHECK(canvas.ClearAll());
+        canvas.SetTool(wind::ToolType::Pen);
+    }
+
     // Direct StrokeEngine Windows Ink variable-width pressure test (Pen +
     // Highlighter + Replay + Undo/Redo + Whole-Stroke Erase).
     Section("StrokeEngine Windows Ink pressure rendering");
@@ -562,6 +804,716 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.AddStrokePoint(D2D1::Point2F(180.0f, 235.0f), false);
         engine.EndStroke(D2D1::Point2F(180.0f, 235.0f), false);
         CHECK(engine.GetStrokeCount() == 1);
+        engine.ClearDeviceResources();
+    }
+
+
+    // Alt cannot be injected through SendMessage (the canvas reads it with
+    // GetKeyState), so Alt+drag cloning is exercised on the engine directly.
+    Section("StrokeEngine Lasso: Alt+drag clone, Shift-constrained move, cancel");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(monitor.Width(), monitor.Height(), monitor.ScaleX());
+        engine.SetConfig(wind::AppConfig::Default());
+        const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT>(monitor.Width()), static_cast<UINT>(monitor.Height()));
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 160.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 160.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(engine.GetStrokeCount() == 1);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), false, -1.0f, /*altHeld=*/true);
+        engine.AddStrokePoint(D2D1::Point2F(250.0f, 200.0f), false);
+        CHECK(engine.IsDraggingSelection());
+        CHECK(engine.FlushToInkTarget(factory, inkRt.Get()).needsRender);
+        engine.AddStrokePoint(D2D1::Point2F(450.0f, 330.0f), false);
+        engine.EndStroke(D2D1::Point2F(450.0f, 330.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.GetSelectedCount() == 1); // the clone
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(450.0f, 330.0f)));
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 1);
+        CHECK(!engine.HasSelection());
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 2);
+
+        // Shift locks a mostly-horizontal move to the horizontal axis.
+        CHECK(!engine.HasSelection());
+        engine.BeginStroke(D2D1::Point2F(150.0f, 100.0f), false);
+        engine.EndStroke(D2D1::Point2F(150.0f, 100.0f), false);
+        CHECK(engine.GetSelectedCount() == 1);
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), true);
+        engine.AddStrokePoint(D2D1::Point2F(260.0f, 150.0f), true);
+        engine.EndStroke(D2D1::Point2F(300.0f, 150.0f), true);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(300.0f, 130.0f)));
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(300.0f, 190.0f))); // no vertical drift
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetState().canRedo);
+
+        // A cancelled drag restores the group in place and pushes no history.
+        CHECK(engine.SelectAll());
+        const bool canRedoBefore = engine.GetState().canRedo;
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(600.0f, 600.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        engine.CancelActiveStroke();
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.GetState().canRedo == canRedoBefore);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+
+        // Arrow keys nudge in pixels; one MoveStrokes action each.
+        CHECK(engine.NudgeSelection(10.0f, 0.0f));
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 2);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: live loop tip + clone drag present every move, idle when still");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(monitor.Width(), monitor.Height(), monitor.ScaleX());
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = true;
+        engine.SetConfig(cfg);
+        const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT>(monitor.Width()), static_cast<UINT>(monitor.Height()));
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+        const auto flush = [&] { return engine.FlushToInkTarget(factory, inkRt.Get()); };
+        const auto contains = [](const RECT& r, D2D1_POINT_2F p) {
+            return static_cast<float>(r.left) <= p.x && p.x < static_cast<float>(r.right) &&
+                   static_cast<float>(r.top) <= p.y && p.y < static_cast<float>(r.bottom);
+        };
+
+        engine.SetTool(wind::ToolType::Pen);
+        for (int i = 0; i < 5; ++i) {
+            const float x = 250.0f + 40.0f * static_cast<float>(i);
+            engine.BeginStroke(D2D1::Point2F(x, 300.0f), false, 0.3f);
+            engine.AddStrokePoint(D2D1::Point2F(x + 15.0f, 340.0f), false, 0.8f);
+            engine.AddStrokePoint(D2D1::Point2F(x + 5.0f, 380.0f), false, 0.5f);
+            engine.EndStroke(D2D1::Point2F(x + 20.0f, 420.0f), false, 0.4f);
+        }
+        engine.SetTool(wind::ToolType::Lasso);
+        flush();
+
+        engine.BeginStroke(D2D1::Point2F(200.0f, 250.0f), false);
+        for (const D2D1_POINT_2F p : { D2D1::Point2F(560.0f, 250.0f), D2D1::Point2F(560.0f, 480.0f),
+                                       D2D1::Point2F(200.0f, 480.0f) }) {
+            engine.AddStrokePoint(p, false);
+            flush();
+        }
+        // Inward moves, including sub-pixel ones: the loop tip must follow each.
+        for (const D2D1_POINT_2F p : { D2D1::Point2F(215.0f, 465.0f), D2D1::Point2F(260.0f, 420.0f),
+                                       D2D1::Point2F(260.5f, 420.25f), D2D1::Point2F(330.0f, 360.0f),
+                                       D2D1::Point2F(330.4f, 360.0f), D2D1::Point2F(450.0f, 290.0f) }) {
+            CHECK(!engine.HasPendingUpdate());
+            engine.AddStrokePoint(p, false);
+            CHECK(engine.HasPendingUpdate());
+            const wind::DirtyUpdate u = flush();
+            CHECK(u.needsRender && !u.fullRedraw);
+            CHECK(contains(u.dirtyRect, p));
+        }
+        engine.AddStrokePoint(D2D1::Point2F(450.0f, 290.0f), false);
+        CHECK(!engine.HasPendingUpdate());
+        engine.EndStroke(D2D1::Point2F(450.0f, 290.0f), false);
+        flush();
+        CHECK(engine.HasSelection()); // the loop crosses the rightmost strokes
+
+        // Alt+drag clone of the whole group, one frame per move.
+        engine.SelectAll();
+        CHECK(engine.GetSelectedCount() == 5);
+        flush();
+        const D2D1_POINT_2F start = D2D1::Point2F(330.0f, 360.0f);
+        CHECK(engine.IsPointInSelection(start));
+        engine.BeginStroke(start, false, -1.0f, /*altHeld=*/true);
+        int frozen = 0;
+        D2D1_POINT_2F p = start;
+        for (int k = 1; k <= 15; ++k) {
+            p = D2D1::Point2F(start.x + 17.0f * static_cast<float>(k), start.y + 6.0f * static_cast<float>(k));
+            engine.AddStrokePoint(p, false);
+            frozen += engine.HasPendingUpdate() ? 0 : 1;
+            CHECK(flush().needsRender);
+        }
+        CHECK(frozen == 0);
+        engine.AddStrokePoint(p, false);
+        CHECK(!engine.HasPendingUpdate());
+        engine.AddStrokePoint(D2D1::Point2F(p.x + 0.2f, p.y + 0.2f), false); // same whole-pixel offset
+        CHECK(!engine.HasPendingUpdate());
+        engine.EndStroke(p, false);
+        flush();
+        CHECK(engine.GetStrokeCount() == 10);
+        CHECK(engine.GetSelectedCount() == 5);
+        CHECK(!engine.HasPendingUpdate());
+
+        // A clone dropped back where it started adds nothing, and its overlay
+        // copy must be erased even though the selection box did not move.
+        const D2D1_POINT_2F back = p;
+        engine.BeginStroke(back, false, -1.0f, /*altHeld=*/true);
+        engine.AddStrokePoint(D2D1::Point2F(back.x + 80.0f, back.y + 40.0f), false);
+        flush();
+        engine.AddStrokePoint(back, false);
+        flush();
+        engine.EndStroke(back, false);
+        CHECK(engine.HasPendingUpdate());
+        CHECK(flush().needsRender);
+        CHECK(engine.GetStrokeCount() == 10);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: per-stroke aura, live pre-select aura, and dashed box");
+    {
+        constexpr UINT kW = 400;
+        constexpr UINT kH = 300;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f); // pure red so blue channel isolates aura/box
+        cfg.penSizesDip[1] = 4.0f;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(frameCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        std::vector<uint8_t> pixels(static_cast<size_t>(kW) * kH * 4);
+        const auto renderAndRead = [&]() -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            wind::ComPtr<ID2D1Bitmap> frameBmp;
+            frameRt->GetBitmap(&frameBmp);
+            if (!frameBmp || FAILED(staging->CopyFromBitmap(nullptr, frameBmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(pixels.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto blueAt = [&](UINT x, UINT y) -> int {
+            return pixels[(static_cast<size_t>(y) * kW + x) * 4 + 0];
+        };
+
+        // Two separated horizontal red strokes (A at y=100, B at y=220).
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(80.0f, 100.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 100.0f), false);
+        engine.BeginStroke(D2D1::Point2F(80.0f, 220.0f), false);
+        engine.EndStroke(D2D1::Point2F(300.0f, 220.0f), false);
+        engine.SetTool(wind::ToolType::Lasso);
+
+        // Live pre-select alpha outline while sweeping around A (before releasing LMB).
+        engine.BeginStroke(D2D1::Point2F(60.0f, 65.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(320.0f, 65.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(320.0f, 135.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(60.0f, 135.0f), false);
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 104) > 50); // crisp live pre-select outline hugs A
+        CHECK(blueAt(190, 110) < 35); // tight outline (not a wide blurry glow; only lasso fill)
+        CHECK(blueAt(190, 224) == 0); // B is untouched
+        // Cancelling the lasso erases the live pre-select outline cleanly.
+        engine.CancelActiveStroke();
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 104) == 0);
+
+        // Selected per-stroke alpha outline + dashed selection box around A and B.
+        CHECK(engine.SelectAll());
+        REQUIRE(renderAndRead());
+        CHECK(blueAt(190, 104) > 90); // crisp outline beside A
+        CHECK(blueAt(190, 224) > 90); // crisp outline beside B
+        CHECK(blueAt(190, 110) < 20); // crisp cutoff outside the outline band (no wide glow)
+        CHECK(blueAt(190, 160) < 30); // empty interior between A and B has only faint box tint
+        CHECK(blueAt(190, 100) < 30); // stroke interior is knocked out (pure red + faint box tint)
+
+        // Left border of the selection box (between A and B, away from both
+        // stroke auras and corner brackets) must hug the aura outline with zero
+        // extra padding (80 - 2 half-width - 3.5 outline - 0.75 half-border = 73.75)
+        // and alternate bright dashes and clear gaps.
+        UINT borderX = 0;
+        int bestBlue = 0;
+        for (UINT x = 66; x <= 78; ++x) {
+            int colMax = 0;
+            for (UINT y = 125; y <= 195; ++y) {
+                colMax = std::max(colMax, blueAt(x, y));
+            }
+            if (colMax > bestBlue) {
+                bestBlue = colMax;
+                borderX = x;
+            }
+        }
+        CHECK(bestBlue > 120);
+        CHECK(borderX == 73 || borderX == 74); // flush against the 3.5 px aura outline (no extra pad)
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(71.0f, 160.0f))); // outside the tight box
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(75.0f, 160.0f)));  // inside the tight box
+        int dashPx = 0;
+        int gapPx = 0;
+        for (UINT y = 125; y <= 195; ++y) {
+            const int b = blueAt(borderX, y);
+            if (b > 120) {
+                ++dashPx;
+            } else if (b < 20) {
+                ++gapPx;
+            }
+        }
+        CHECK(dashPx > 15);
+        CHECK(gapPx > 15);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: corner scaling, Shift aspect lock, constant stroke width, flip, undo/redo");
+    {
+        CHECK(wind::CursorManager::SizeNWSE() != nullptr);
+        CHECK(wind::CursorManager::SizeNESW() != nullptr);
+
+        constexpr UINT kW = 600;
+        constexpr UINT kH = 500;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.smoothingEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f);
+        cfg.penSizesDip[1] = 4.0f;
+        cfg.rectCornerRadiusDip = 0.0f;
+        cfg.shapeFilled = false;
+        cfg.shapeDashed = false;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> inkCtx;
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(inkRt->QueryInterface(IID_PPV_ARGS(&inkCtx))));
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(inkCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        const auto readTargetPixels = [&](ID2D1BitmapRenderTarget* rt, std::vector<uint8_t>& out) -> bool {
+            wind::ComPtr<ID2D1Bitmap> bmp;
+            rt->GetBitmap(&bmp);
+            if (!bmp || FAILED(staging->CopyFromBitmap(nullptr, bmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            out.resize(static_cast<size_t>(kW) * kH * 4);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(out.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto readInkPixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            return readTargetPixels(inkRt.Get(), out);
+        };
+        const auto renderFramePixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            return readTargetPixels(frameRt.Get(), out);
+        };
+        const auto countVerticalStrokePx = [&](const std::vector<uint8_t>& px, UINT x, UINT yLo, UINT yHi) -> int {
+            int count = 0;
+            for (UINT y = yLo; y <= yHi; ++y) {
+                if (px[(static_cast<size_t>(y) * kW + x) * 4 + 3] > 128) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // Tiny 1-dot selection still preserves an interior region for move drags.
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(50.0f, 50.0f), false);
+        engine.EndStroke(D2D1::Point2F(50.0f, 50.0f), false);
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        const D2D1_RECT_F dotBox = engine.GetSelectionBox();
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(dotBox.left, dotBox.top)) ==
+              wind::SelectionHandle::TopLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(50.0f, 50.0f)) == wind::SelectionHandle::None);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(50.0f, 50.0f)));
+        engine.ClearAll(inkRt.Get());
+
+        // Draw a 100x50 rectangle (4px border) + interior Pen stroke, then select all.
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(120.0f, 125.0f), false);
+        engine.EndStroke(D2D1::Point2F(180.0f, 125.0f), false);
+
+        std::vector<uint8_t> beforeInk;
+        REQUIRE(readInkPixels(beforeInk));
+        const int beforeThick = countVerticalStrokePx(beforeInk, 150, 90, 110);
+        CHECK(beforeThick >= 3 && beforeThick <= 5);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        const D2D1_RECT_F box0 = engine.GetSelectionBox();
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.left, box0.top)) == wind::SelectionHandle::TopLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.right, box0.top)) == wind::SelectionHandle::TopRight);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.right, box0.bottom)) ==
+              wind::SelectionHandle::BottomRight);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(box0.left, box0.bottom)) ==
+              wind::SelectionHandle::BottomLeft);
+        CHECK(engine.HitTestSelectionHandle(D2D1::Point2F(150.0f, 125.0f)) == wind::SelectionHandle::None);
+
+        // Short click on a corner leaves selection and geometry unchanged.
+        engine.BeginStroke(D2D1::Point2F(box0.left, box0.top), false);
+        engine.AddStrokePoint(D2D1::Point2F(box0.left + 2.0f, box0.top + 2.0f), false);
+        engine.EndStroke(D2D1::Point2F(box0.left + 2.0f, box0.top + 2.0f), false);
+        CHECK(engine.GetSelectedCount() == 2);
+        CHECK(std::fabs(engine.GetSelectionBox().left - box0.left) < 0.01f);
+
+        // Free asymmetric stretch from BottomRight (+150, +50 -> 2.5x width, 2.0x height).
+        const D2D1_POINT_2F br0 = D2D1::Point2F(box0.right, box0.bottom);
+        const D2D1_POINT_2F brFree = D2D1::Point2F(box0.right + 150.0f, box0.bottom + 50.0f);
+        engine.BeginStroke(br0, false);
+        CHECK(engine.IsScalingSelection());
+        CHECK(engine.ActiveScaleHandle() == wind::SelectionHandle::BottomRight);
+        engine.AddStrokePoint(brFree, false);
+        CHECK(engine.IsScalingSelection());
+        CHECK(!engine.IsDraggingSelection());
+        CHECK(engine.FlushToInkTarget(factory, inkRt.Get()).needsRender);
+        const D2D1_RECT_F liveFreeBox = engine.GetSelectionBox();
+        CHECK(std::fabs(liveFreeBox.left - box0.left) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.top - box0.top) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.right - (box0.right + 150.0f)) < 0.01f);
+        CHECK(std::fabs(liveFreeBox.bottom - (box0.bottom + 50.0f)) < 0.01f);
+        // Live vector preview draws stretched bottom edge at y=200 on the overlay while ink is hidden.
+        std::vector<uint8_t> liveOverlayFrame;
+        REQUIRE(renderFramePixels(liveOverlayFrame));
+        CHECK(countVerticalStrokePx(liveOverlayFrame, 225, 190, 210) >= 3);
+        std::vector<uint8_t> hiddenInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), hiddenInk));
+        CHECK(countVerticalStrokePx(hiddenInk, 150, 90, 110) == 0);
+        engine.EndStroke(brFree, false);
+        CHECK(!engine.IsSelecting());
+
+        std::vector<uint8_t> afterFreeInk;
+        REQUIRE(readInkPixels(afterFreeInk));
+        const D2D1_RECT_F freeBox = engine.GetSelectionBox();
+        CHECK(std::fabs(freeBox.right - (box0.right + 150.0f)) < 0.01f);
+        CHECK(std::fabs(freeBox.bottom - (box0.bottom + 50.0f)) < 0.01f);
+        // Stroke width stays constant on both top and stretched bottom horizontal edges.
+        const int afterTopThick = countVerticalStrokePx(afterFreeInk, 225, 90, 110);
+        const int afterBottomThick = countVerticalStrokePx(afterFreeInk, 225, 190, 210);
+        CHECK(std::abs(afterTopThick - beforeThick) <= 1);
+        CHECK(std::abs(afterBottomThick - beforeThick) <= 1);
+
+        // Lossless Undo / Redo restores exact pre- and post-scale ink layers.
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(!engine.HasSelection());
+        std::vector<uint8_t> undoInk;
+        REQUIRE(readInkPixels(undoInk));
+        CHECK(undoInk == beforeInk);
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        std::vector<uint8_t> redoInk;
+        REQUIRE(readInkPixels(redoInk));
+        CHECK(redoInk == afterFreeInk);
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.SelectAll());
+        CHECK(std::fabs(engine.GetSelectionBox().right - box0.right) < 0.01f);
+
+        // Shift locks aspect ratio proportionally and responds live to Shift toggles.
+        engine.BeginStroke(br0, true);
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        const D2D1_RECT_F shiftLive1 = engine.GetSelectionBox();
+        const float dW1 = (shiftLive1.right - shiftLive1.left) - (box0.right - box0.left);
+        const float dH1 = (shiftLive1.bottom - shiftLive1.top) - (box0.bottom - box0.top);
+        CHECK(dW1 > 79.0f && dW1 < 81.0f);
+        CHECK(std::fabs(dW1 - 2.0f * dH1) < 0.01f);
+        // Toggle Shift off mid-drag -> snaps back to pure horizontal stretch.
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), false);
+        const D2D1_RECT_F unshiftLive = engine.GetSelectionBox();
+        CHECK(std::fabs(unshiftLive.right - (box0.right + 100.0f)) < 0.01f);
+        CHECK(std::fabs(unshiftLive.bottom - box0.bottom) < 0.01f);
+        // Toggle Shift back on -> aspect ratio re-locks cleanly.
+        engine.AddStrokePoint(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        const D2D1_RECT_F resLocked = engine.GetSelectionBox();
+        const float dW2 = (resLocked.right - resLocked.left) - (box0.right - box0.left);
+        const float dH2 = (resLocked.bottom - resLocked.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dW2 - 2.0f * dH2) < 0.01f);
+        engine.EndStroke(D2D1::Point2F(box0.right + 100.0f, box0.bottom), true);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        const D2D1_RECT_F committedShift = engine.GetSelectionBox();
+        const float dWc = (committedShift.right - committedShift.left) - (box0.right - box0.left);
+        const float dHc = (committedShift.bottom - committedShift.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dWc - 2.0f * dHc) < 0.01f);
+
+        // Cancel mid-scale restores exact pre-scale bounds and pushes no history.
+        const bool canRedoBeforeCancel = engine.GetState().canRedo;
+        engine.BeginStroke(D2D1::Point2F(committedShift.left, committedShift.top), false);
+        engine.AddStrokePoint(D2D1::Point2F(committedShift.left - 30.0f, committedShift.top - 20.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        engine.CancelActiveStroke();
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetState().canRedo == canRedoBeforeCancel);
+        CHECK(std::fabs(engine.GetSelectionBox().left - committedShift.left) < 0.01f);
+
+        // Dragging across the anchor mirrors the active handle and clamps >= 4 DIP.
+        engine.BeginStroke(D2D1::Point2F(committedShift.right, committedShift.bottom), false);
+        engine.AddStrokePoint(D2D1::Point2F(40.0f, committedShift.bottom), false);
+        CHECK(engine.ActiveScaleHandle() == wind::SelectionHandle::BottomLeft);
+        // Dragging right onto the TopLeft anchor never collapses to zero span.
+        engine.AddStrokePoint(D2D1::Point2F(100.0f, 100.0f), false);
+        const D2D1_RECT_F minBox = engine.GetSelectionBox();
+        CHECK(minBox.right - minBox.left >= 4.0f);
+        CHECK(minBox.bottom - minBox.top >= 4.0f);
+        engine.EndStroke(D2D1::Point2F(40.0f, committedShift.bottom), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: 1200-stroke GPU bitmap scale preview + exact vector commit");
+    {
+        constexpr UINT kW = 600;
+        constexpr UINT kH = 500;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = false;
+        cfg.smoothingEnabled = false;
+        cfg.palette[0] = D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f);
+        cfg.penSizesDip[1] = 4.0f;
+        cfg.rectCornerRadiusDip = 0.0f;
+        cfg.shapeFilled = false;
+        cfg.shapeDashed = false;
+        engine.SetConfig(cfg);
+        engine.SetColorIndex(0);
+        engine.SetBrushSize(wind::BrushSize::Medium);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        wind::ComPtr<ID2D1BitmapRenderTarget> frameRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &frameRt)));
+        wind::ComPtr<ID2D1DeviceContext> inkCtx;
+        wind::ComPtr<ID2D1DeviceContext> frameCtx;
+        REQUIRE(SUCCEEDED(inkRt->QueryInterface(IID_PPV_ARGS(&inkCtx))));
+        REQUIRE(SUCCEEDED(frameRt->QueryInterface(IID_PPV_ARGS(&frameCtx))));
+        const D2D1_BITMAP_PROPERTIES1 readProps =
+            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt);
+        wind::ComPtr<ID2D1Bitmap1> staging;
+        REQUIRE(SUCCEEDED(inkCtx->CreateBitmap(sz, nullptr, 0, readProps, &staging)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        const auto readTargetPixels = [&](ID2D1BitmapRenderTarget* rt, std::vector<uint8_t>& out) -> bool {
+            wind::ComPtr<ID2D1Bitmap> bmp;
+            rt->GetBitmap(&bmp);
+            if (!bmp || FAILED(staging->CopyFromBitmap(nullptr, bmp.Get(), nullptr))) {
+                return false;
+            }
+            D2D1_MAPPED_RECT mapped{};
+            if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                return false;
+            }
+            out.resize(static_cast<size_t>(kW) * kH * 4);
+            for (UINT y = 0; y < kH; ++y) {
+                std::memcpy(out.data() + static_cast<size_t>(y) * kW * 4,
+                            mapped.bits + static_cast<size_t>(y) * mapped.pitch, static_cast<size_t>(kW) * 4);
+            }
+            staging->Unmap();
+            return true;
+        };
+        const auto renderFramePixels = [&](std::vector<uint8_t>& out) -> bool {
+            engine.FlushToInkTarget(factory, inkRt.Get());
+            wind::ComPtr<ID2D1Bitmap> inkBmp;
+            inkRt->GetBitmap(&inkBmp);
+            if (!inkBmp) {
+                return false;
+            }
+            const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            frameCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            frameCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+            frameCtx->BeginDraw();
+            frameCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            frameCtx->DrawBitmap(inkBmp.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+            engine.RenderLiveOverlay(factory, frameCtx.Get());
+            if (FAILED(frameCtx->EndDraw())) {
+                return false;
+            }
+            return readTargetPixels(frameRt.Get(), out);
+        };
+        const auto countVerticalStrokePx = [&](const std::vector<uint8_t>& px, UINT x, UINT yLo, UINT yHi) -> int {
+            int count = 0;
+            for (UINT y = yLo; y <= yHi; ++y) {
+                if (px[(static_cast<size_t>(y) * kW + x) * 4 + 3] > 128) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // Outer reference rectangle + 1,199 interior strokes cleanly inside it.
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 150.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 150.0f), false);
+        for (int i = 0; i < 1199; ++i) {
+            const float x0 = 120.0f + static_cast<float>(i % 60);
+            const float y0 = 115.0f + static_cast<float>((i / 60) % 25);
+            engine.SetTool((i % 3 == 0) ? wind::ToolType::Line
+                           : ((i % 3 == 1) ? wind::ToolType::Rectangle : wind::ToolType::Pen));
+            engine.BeginStroke(D2D1::Point2F(x0, y0), false);
+            engine.AddStrokePoint(D2D1::Point2F(x0 + 12.0f, y0 + 6.0f), false);
+            engine.EndStroke(D2D1::Point2F(x0 + 12.0f, y0 + 6.0f), false);
+            if ((i & 63) == 63) {
+                engine.FlushToInkTarget(factory, inkRt.Get());
+            }
+        }
+        REQUIRE(engine.GetStrokeCount() == 1200);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        std::vector<uint8_t> beforeInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), beforeInk));
+        const int beforeThick = countVerticalStrokePx(beforeInk, 150, 92, 108);
+        CHECK(beforeThick >= 3 && beforeThick <= 5);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        CHECK(engine.GetSelectedCount() == 1200);
+        const D2D1_RECT_F box0 = engine.GetSelectionBox();
+        const D2D1_POINT_2F br0 = D2D1::Point2F(box0.right, box0.bottom);
+
+        // Stretch via BottomRight (+150, +50 -> 2.5x X, 2.0x Y), hitting GPU bitmap preview.
+        engine.BeginStroke(br0, false);
+        engine.AddStrokePoint(D2D1::Point2F(br0.x + 150.0f, br0.y + 50.0f), false);
+        CHECK(engine.IsScalingSelection());
+        std::vector<uint8_t> liveScaledFrame;
+        REQUIRE(renderFramePixels(liveScaledFrame));
+        CHECK(countVerticalStrokePx(liveScaledFrame, 225, 190, 210) >= 3);
+        std::vector<uint8_t> hiddenInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), hiddenInk));
+        CHECK(countVerticalStrokePx(hiddenInk, 150, 92, 108) == 0);
+
+        // Shrink back inside the old rect -> zero stale ghosts outside the shrunk bounds.
+        engine.AddStrokePoint(D2D1::Point2F(br0.x - 40.0f, br0.y - 20.0f), false);
+        std::vector<uint8_t> liveShrunkFrame;
+        REQUIRE(renderFramePixels(liveShrunkFrame));
+        CHECK(countVerticalStrokePx(liveShrunkFrame, 240, 140, 210) == 0);
+
+        // Lock proportionally with Shift (+100 horiz on 100x50 -> +80 X, +40 Y) and commit.
+        engine.AddStrokePoint(D2D1::Point2F(br0.x + 100.0f, br0.y), true);
+        const D2D1_RECT_F shiftLive = engine.GetSelectionBox();
+        const float dW = (shiftLive.right - shiftLive.left) - (box0.right - box0.left);
+        const float dH = (shiftLive.bottom - shiftLive.top) - (box0.bottom - box0.top);
+        CHECK(std::fabs(dW - 2.0f * dH) < 0.01f);
+
+        // Re-stretch to 2.5x X, 2.0x Y and release: vector commit keeps stroke width constant.
+        const D2D1_POINT_2F brFinal = D2D1::Point2F(br0.x + 150.0f, br0.y + 50.0f);
+        engine.EndStroke(brFinal, false);
+        CHECK(!engine.IsSelecting());
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        std::vector<uint8_t> afterCommitInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), afterCommitInk));
+        const int topThickAfter = countVerticalStrokePx(afterCommitInk, 225, 92, 108);
+        const int bottomThickAfter = countVerticalStrokePx(afterCommitInk, 225, 192, 208);
+        CHECK(std::abs(topThickAfter - beforeThick) <= 1);
+        CHECK(std::abs(bottomThickAfter - beforeThick) <= 1);
+
+        // Lossless Undo / Redo across all 1,200 strokes.
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        std::vector<uint8_t> undoInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), undoInk));
+        CHECK(undoInk == beforeInk);
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        std::vector<uint8_t> redoInk;
+        REQUIRE(readTargetPixels(inkRt.Get(), redoInk));
+        CHECK(redoInk == afterCommitInk);
         engine.ClearDeviceResources();
     }
 
@@ -622,6 +1574,28 @@ bool TestFloatingToolbox(wind::GraphicsDevice& graphics, wind::FloatingToolbox& 
     state.canClear = true;
     toolbox.UpdateState(state);
     CHECK(toolbox.GetPresentCount() == 2);
+
+    Section("FloatingToolbox Lasso row: presents only on selection/clipboard change");
+    state.tool = wind::ToolType::Lasso;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 3);
+    state.selectedCount = 2;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 4);
+    state.hasClipboard = true;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 5);
+    toolbox.UpdateState(state);
+    PumpMessagesFor(150);
+    CHECK(toolbox.GetPresentCount() == 5);
+    state.selectedCount = 12; // "12 items" readout widens the pill
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 6);
+    state.selectedCount = 0;
+    state.hasClipboard = false;
+    state.tool = wind::ToolType::Highlighter;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 7);
 
     Section("FloatingToolbox::Dismiss animation & re-Show");
     toolbox.Dismiss();
@@ -840,6 +1814,21 @@ bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
     state.tool = wind::ToolType::Arrow;
     menu.UpdateState(state);
     CHECK(menu.GetPresentCount() == 2);
+
+    Section("RadialMenu Lasso wedge: hub selection count, zero idle redraws");
+    state.tool = wind::ToolType::Lasso;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 3);
+    state.selectedCount = 3;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 4);
+    menu.UpdateState(state);
+    PumpMessagesFor(150);
+    CHECK(menu.GetPresentCount() == 4);
+    state.selectedCount = 0;
+    state.tool = wind::ToolType::Arrow;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 5);
 
     Section("RadialMenu::Dismiss & RecoverFromDeviceLost");
     menu.Dismiss();

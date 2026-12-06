@@ -113,6 +113,19 @@ public:
     bool ClearAll();
     size_t GetStrokeCount() const noexcept;
 
+    // Lasso selection editing (each edit is one undoable step).
+    bool DuplicateSelection();
+    bool CopySelection();
+    bool CutSelection();
+    // atCursor: centre the paste on the pointer when it is over the canvas
+    // (not over overlay UI); otherwise step it off the copied position.
+    bool PasteSelection(bool atCursor);
+    bool DeleteSelection();
+    bool SelectAllStrokes();
+    // Cancels a selection drag and drops the selection; true if anything changed.
+    bool ClearSelection();
+    bool HasSelection() const noexcept;
+
     // Batched frame-throttled rendering hooks
     bool HasPendingRender() const noexcept;
     bool HasLatencyTokenHeld() const noexcept;
@@ -147,6 +160,10 @@ private:
     // hotkeyToggleEraser / hotkeyToggleConfig (primary & secondary binds).
     bool DispatchKeyShortcut(UINT vk, bool isRepeat);
     bool DispatchMouseShortcut(MouseBindButton button, const POINT* screenPt = nullptr);
+    bool DispatchSelectionShortcut(UINT vk, UINT mods, bool isRepeat);
+    bool NudgeSelection(float dxDip, float dyDip);
+    // Presents the result of a selection edit and syncs cursor + UI state.
+    bool FinishSelectionEdit(bool changed);
     void ToggleEraser();
     void InvokeToggleConfig();
     void InvokeRadialMenu(POINT screenPt, RadialTrigger trigger);
@@ -162,6 +179,7 @@ private:
     // Screen position of the pointer the user is looking at: the software
     // cursor, a hovering pen, else the OS cursor.
     POINT CurrentPointerScreenPos() const;
+    D2D1_POINT_2F ScreenToCanvas(POINT screenPt) const noexcept;
     void UpdateEraserCursorAndOverlay();
     void RequestCursorRefresh() const;
     bool CreateSwapChain(UINT width, UINT height);
