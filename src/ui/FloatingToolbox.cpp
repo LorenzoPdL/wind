@@ -67,6 +67,8 @@ constexpr float kIconGrid = 24.0f;
 constexpr float kIconStrokeGrid = 1.55f;     // stroke width in icon-grid units
 constexpr float kEraserRingStrokeDip = 1.35f;
 constexpr float kReadoutWidthDip = 48.0f;
+constexpr float kSelectionReadoutWidthDip = 64.0f; // fits "24 items"
+
 constexpr float kReadoutHeightDip = 24.0f;
 constexpr float kReadoutFontDip = 11.5f;
 
@@ -120,20 +122,27 @@ constexpr size_t kIconArrow = 3;
 constexpr size_t kIconRectangle = 4;
 constexpr size_t kIconEllipse = 5;
 constexpr size_t kIconEraser = 6;
-constexpr size_t kIconUndo = 7;
-constexpr size_t kIconRedo = 8;
-constexpr size_t kIconClear = 9;
-constexpr size_t kIconSettings = 10;
-constexpr size_t kIconClose = 11;
-constexpr size_t kIconSmoothing = 12;
-constexpr size_t kIconDashed = 13;
-constexpr size_t kIconDoubleArrow = 14;
-constexpr size_t kIconFillSquare = 15;
-constexpr size_t kIconFillCircle = 16;
-constexpr size_t kIconRounded = 17;
-constexpr size_t kIconWholeStroke = 18;
+constexpr size_t kIconLasso = 7;
+constexpr size_t kIconUndo = 8;
+constexpr size_t kIconRedo = 9;
+constexpr size_t kIconClear = 10;
+constexpr size_t kIconSettings = 11;
+constexpr size_t kIconClose = 12;
+constexpr size_t kIconSmoothing = 13;
+constexpr size_t kIconDashed = 14;
+constexpr size_t kIconDoubleArrow = 15;
+constexpr size_t kIconFillSquare = 16;
+constexpr size_t kIconFillCircle = 17;
+constexpr size_t kIconRounded = 18;
+constexpr size_t kIconWholeStroke = 19;
+constexpr size_t kIconClone = 20;
+constexpr size_t kIconCopy = 21;
+constexpr size_t kIconPaste = 22;
+constexpr size_t kIconTrash = 23;
+constexpr size_t kIconSelectAll = 24;
 static_assert(kIconPen + static_cast<size_t>(ToolType::Ellipse) == kIconEllipse);
 static_assert(kIconPen + static_cast<size_t>(ToolType::Eraser) == kIconEraser);
+static_assert(kIconPen + static_cast<size_t>(ToolType::Lasso) == kIconLasso);
 
 // Palette: macOS dark Liquid Glass HUD (translucent graphite + white vibrancy).
 constexpr D2D1_COLOR_F kGlassTop{ 0.085f, 0.090f, 0.105f, 0.62f };        // over blurred backdrop
@@ -187,7 +196,8 @@ double NowSeconds() {
 bool SameState(const ToolState& a, const ToolState& b) {
     return a.tool == b.tool && a.colorIndex == b.colorIndex && a.size == b.size &&
            a.canUndo == b.canUndo && a.canRedo == b.canRedo && a.canClear == b.canClear &&
-           a.configOpen == b.configOpen;
+           a.configOpen == b.configOpen && a.selectedCount == b.selectedCount &&
+           a.hasClipboard == b.hasClipboard;
 }
 
 bool SameColor(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
@@ -269,6 +279,14 @@ void FormatSizeText(float sizeDip, wchar_t* buffer, size_t count) {
         swprintf_s(buffer, count, L"%.0f px", rounded);
     } else {
         swprintf_s(buffer, count, L"%.1f px", sizeDip);
+    }
+}
+
+void FormatSelectionText(size_t selected, wchar_t* buffer, size_t count) {
+    if (selected == 0) {
+        swprintf_s(buffer, count, L"None");
+    } else {
+        swprintf_s(buffer, count, selected == 1 ? L"%zu item" : L"%zu items", selected);
     }
 }
 
@@ -660,6 +678,30 @@ bool FloatingToolbox::CreateIconGeometries() {
         icons_[kIconEraser].fillAlpha = 0.38f;
     }
 
+    // Lasso (lasso): an open freehand loop whose tail drops from a small knot.
+    {
+        const auto loop = [](ID2D1GeometrySink* sink, D2D1_FIGURE_BEGIN begin) {
+            sink->BeginFigure(Pt(8.6f, 15.0f), begin);
+            sink->AddBezier(D2D1::BezierSegment(Pt(4.6f, 13.6f), Pt(3.0f, 10.4f), Pt(4.8f, 7.6f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(7.0f, 4.2f), Pt(14.2f, 3.0f), Pt(18.4f, 5.4f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(21.8f, 7.4f), Pt(21.2f, 11.8f), Pt(17.2f, 13.8f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(14.6f, 15.1f), Pt(11.4f, 15.5f), Pt(8.6f, 15.0f)));
+        };
+        icons_[kIconLasso].stroke = BuildPath(factory, [&](ID2D1GeometrySink* sink) {
+            loop(sink, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->BeginFigure(Pt(8.6f, 15.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddBezier(D2D1::BezierSegment(Pt(7.6f, 16.8f), Pt(8.8f, 18.6f), Pt(7.2f, 20.8f)));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            AddCircle(sink, Pt(9.2f, 15.4f), 1.3f);
+        });
+        icons_[kIconLasso].fill = BuildPath(factory, [&](ID2D1GeometrySink* sink) {
+            loop(sink, D2D1_FIGURE_BEGIN_FILLED);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        icons_[kIconLasso].fillAlpha = 0.16f;
+    }
+
     // Undo (arrow.uturn.backward): chevron + U-turn return path.
     icons_[kIconUndo].stroke = BuildPath(factory, [](ID2D1GeometrySink* sink) {
         AddPolyline(sink, { Pt(8.8f, 13.6f), Pt(4.2f, 9.0f), Pt(8.8f, 4.4f) }, false);
@@ -829,6 +871,77 @@ bool FloatingToolbox::CreateIconGeometries() {
         AddPolyline(sink, { Pt(20.0f, 4.4f), Pt(14.6f, 9.8f) }, false);
     });
     icons_[kIconWholeStroke].accentWidth = kIconStrokeGrid;
+
+    // --- Lasso Row 2 actions. -----------------------------------------------
+
+    // Clone (plus.square.on.square): the copy in front carries a plus.
+    icons_[kIconClone].stroke = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        AddPolyline(sink, { Pt(8.5f, 7.6f), Pt(8.5f, 3.5f), Pt(20.5f, 3.5f), Pt(20.5f, 15.5f), Pt(16.4f, 15.5f) },
+                    false);
+        AddPolyline(sink, { Pt(3.5f, 8.5f), Pt(15.5f, 8.5f), Pt(15.5f, 20.5f), Pt(3.5f, 20.5f) }, true);
+        AddPolyline(sink, { Pt(9.5f, 11.6f), Pt(9.5f, 17.4f) }, false);
+        AddPolyline(sink, { Pt(6.6f, 14.5f), Pt(12.4f, 14.5f) }, false);
+    });
+
+    // Copy (doc.on.doc): two stacked pages, the front one lightly frosted.
+    icons_[kIconCopy].stroke = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        AddPolyline(sink, { Pt(9.0f, 7.4f), Pt(9.0f, 3.5f), Pt(19.5f, 3.5f), Pt(19.5f, 16.0f), Pt(15.6f, 16.0f) },
+                    false);
+        AddPolyline(sink, { Pt(4.5f, 8.0f), Pt(15.0f, 8.0f), Pt(15.0f, 20.5f), Pt(4.5f, 20.5f) }, true);
+        AddPolyline(sink, { Pt(7.4f, 12.4f), Pt(12.1f, 12.4f) }, false);
+        AddPolyline(sink, { Pt(7.4f, 16.0f), Pt(12.1f, 16.0f) }, false);
+    });
+    icons_[kIconCopy].fill = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        AddPolyline(sink, { Pt(4.5f, 8.0f), Pt(15.0f, 8.0f), Pt(15.0f, 20.5f), Pt(4.5f, 20.5f) }, true);
+    });
+    icons_[kIconCopy].fillAlpha = 0.18f;
+
+    // Paste (doc.on.clipboard): clipboard board with a solid clip tab.
+    {
+        ComPtr<ID2D1RoundedRectangleGeometry> board;
+        ComPtr<ID2D1RoundedRectangleGeometry> clip;
+        HRESULT hr = factory->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(D2D1::RectF(5.0f, 5.0f, 19.0f, 21.0f), 2.5f, 2.5f), &board);
+        if (SUCCEEDED(hr)) {
+            hr = factory->CreateRoundedRectangleGeometry(
+                D2D1::RoundedRect(D2D1::RectF(9.0f, 3.0f, 15.0f, 6.6f), 1.2f, 1.2f), &clip);
+        }
+        if (FAILED(hr)) {
+            DebugLogHr(L"FloatingToolbox: CreateRoundedRectangleGeometry (paste)", hr);
+            return false;
+        }
+        board.As(&icons_[kIconPaste].stroke);
+        clip.As(&icons_[kIconPaste].fill);
+        icons_[kIconPaste].fillAlpha = 1.0f;
+    }
+
+    // Delete (trash): lid with handle over a tapered can.
+    icons_[kIconTrash].stroke = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        AddPolyline(sink, { Pt(4.0f, 6.5f), Pt(20.0f, 6.5f) }, false);
+        AddPolyline(sink, { Pt(9.5f, 6.5f), Pt(9.5f, 3.8f), Pt(14.5f, 3.8f), Pt(14.5f, 6.5f) }, false);
+        AddPolyline(sink, { Pt(6.0f, 6.5f), Pt(7.2f, 20.4f), Pt(16.8f, 20.4f), Pt(18.0f, 6.5f) }, false);
+        AddPolyline(sink, { Pt(10.2f, 10.2f), Pt(10.4f, 16.6f) }, false);
+        AddPolyline(sink, { Pt(13.8f, 10.2f), Pt(13.6f, 16.6f) }, false);
+    });
+
+    // Select All (rectangle.dashed): a dashed marquee around a frosted fill.
+    icons_[kIconSelectAll].stroke = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        constexpr float lo = 4.0f;
+        constexpr float hi = 20.0f;
+        // Corner brackets plus one dash centred on each edge.
+        AddPolyline(sink, { Pt(lo, lo + 3.6f), Pt(lo, lo), Pt(lo + 3.6f, lo) }, false);
+        AddPolyline(sink, { Pt(hi - 3.6f, lo), Pt(hi, lo), Pt(hi, lo + 3.6f) }, false);
+        AddPolyline(sink, { Pt(hi, hi - 3.6f), Pt(hi, hi), Pt(hi - 3.6f, hi) }, false);
+        AddPolyline(sink, { Pt(lo + 3.6f, hi), Pt(lo, hi), Pt(lo, hi - 3.6f) }, false);
+        AddPolyline(sink, { Pt(10.4f, lo), Pt(13.6f, lo) }, false);
+        AddPolyline(sink, { Pt(10.4f, hi), Pt(13.6f, hi) }, false);
+        AddPolyline(sink, { Pt(lo, 10.4f), Pt(lo, 13.6f) }, false);
+        AddPolyline(sink, { Pt(hi, 10.4f), Pt(hi, 13.6f) }, false);
+    });
+    icons_[kIconSelectAll].fill = BuildPath(factory, [](ID2D1GeometrySink* sink) {
+        AddPolyline(sink, { Pt(7.5f, 7.5f), Pt(16.5f, 7.5f), Pt(16.5f, 16.5f), Pt(7.5f, 16.5f) }, true);
+    });
+    icons_[kIconSelectAll].fillAlpha = 0.45f;
 
     for (const auto& icon : icons_) {
         if (!icon.stroke) {
@@ -1084,7 +1197,7 @@ bool FloatingToolbox::ContainsScreenPoint(POINT screenPt) const {
 // ============================================================================
 
 void FloatingToolbox::ComputeLayout(const MonitorInfo& monitor) {
-    static_assert(kIconWholeStroke + 1 == kIconCount, "one icon per tool, action and Row 2 toggle");
+    static_assert(kIconSelectAll + 1 == kIconCount, "one icon per tool, action, Row 2 toggle and Lasso action");
     const float s = std::max(0.5f, monitor.ScaleX());
     scale_ = s;
     shadowPadSide_ = std::round(kShadowPadSideDip * s);
@@ -1112,7 +1225,7 @@ void FloatingToolbox::ComputeLayout(const MonitorInfo& monitor) {
     const float buttonTop = pillTop + inset;
     float x = shadowPadSide_ + inset;
 
-    // Row 1: 7 tools | 4 global actions. It alone fixes the bar width, so
+    // Row 1: 8 tools | 5 global actions. It alone fixes the bar width, so
     // switching tools (which only re-flows Row 2) never resizes the shell.
     controlCount_ = 0;
     const auto place = [&](ControlKind kind, size_t id) {
@@ -1250,6 +1363,20 @@ void FloatingToolbox::LayoutRow2() {
         divider();
         addSizes();
         break;
+    case ToolType::Lasso: {
+        const auto addAction = [&](SelectionActionKind action) {
+            add(ControlKind::SelectionAction, static_cast<size_t>(action), chipPx_, chipGapPx);
+        };
+        add(ControlKind::SelectionReadout, 0, std::round(kSelectionReadoutWidthDip * s), 0.0f);
+        divider();
+        addAction(SelectionActionKind::Duplicate);
+        addAction(SelectionActionKind::Copy);
+        addAction(SelectionActionKind::Paste);
+        addAction(SelectionActionKind::Delete);
+        divider();
+        addAction(SelectionActionKind::SelectAll);
+        break;
+    }
     case ToolType::Eraser:
     default:
         addToggle(ToggleKind::WholeStroke);
@@ -2045,7 +2172,7 @@ void FloatingToolbox::DrawReadout(ID2D1DeviceContext* context, const D2D1_RECT_F
 
     context->SetTransform(D2D1::Matrix3x2F::Translation(pill.left, pill.top));
     brush_->SetColor(well);
-    if (readoutGeometry_) {
+    if (readoutGeometry_ && std::fabs(w - readoutWidthPx_) < 0.5f) {
         context->FillGeometry(readoutGeometry_.Get(), brush_.Get());
     } else {
         context->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), h * 0.5f, h * 0.5f),
@@ -2209,6 +2336,8 @@ bool FloatingToolbox::Render() {
         std::clamp(state_.colorIndex, 0, static_cast<int>(kColorPaletteCount) - 1))];
     const std::array<float, 3>& sizes = SizesForTool(config_, state_.tool);
     constexpr size_t kActionIcons[kActionCount] = { kIconUndo, kIconRedo, kIconClear, kIconSettings, kIconClose };
+    constexpr size_t kSelectionIcons[kSelectionActionCount] = { kIconClone, kIconCopy, kIconPaste, kIconTrash,
+                                                                kIconSelectAll };
 
     for (size_t i = 0; i < controlCount_; ++i) {
         const Control& control = controls_[i];
@@ -2348,6 +2477,22 @@ bool FloatingToolbox::Render() {
             DrawReadout(context, r, text, true, hovered, pressed);
             break;
         }
+
+        case ControlKind::SelectionReadout: {
+            wchar_t text[24]{};
+            FormatSelectionText(state_.selectedCount, text, std::size(text));
+            DrawReadout(context, r, text, state_.selectedCount > 0, false, false);
+            break;
+        }
+
+        case ControlKind::SelectionAction: {
+            chrome(r, false, hovered, pressed);
+            const D2D1_COLOR_F iconColor =
+                IsControlInteractive(i) ? glyphColor(pressed, hovered) : WithAlpha(kIconIdle, kDisabledAlpha);
+            DrawIcon(context, kSelectionIcons[std::min<size_t>(control.id, kSelectionActionCount - 1)], c,
+                     kChipIconDip, iconColor, nullptr);
+            break;
+        }
         }
     }
 
@@ -2429,6 +2574,22 @@ bool FloatingToolbox::IsControlInteractive(size_t index) const {
         }
         if (control.id == kActionClear) {
             return state_.canClear;
+        }
+    }
+    if (control.kind == ControlKind::SelectionReadout) {
+        return false; // display only: no hover, no click, no wheel
+    }
+    if (control.kind == ControlKind::SelectionAction) {
+        switch (static_cast<SelectionActionKind>(control.id)) {
+        case SelectionActionKind::Paste:
+            return state_.hasClipboard;
+        case SelectionActionKind::SelectAll:
+            return state_.canClear;
+        case SelectionActionKind::Duplicate:
+        case SelectionActionKind::Copy:
+        case SelectionActionKind::Delete:
+        default:
+            return state_.selectedCount > 0;
         }
     }
     return true;
@@ -2636,7 +2797,32 @@ void FloatingToolbox::ActivateControl(size_t index) {
         CommitConfig(next);
         break;
     }
+    case ControlKind::SelectionAction: {
+        std::function<void()> cb;
+        switch (static_cast<SelectionActionKind>(control.id)) {
+        case SelectionActionKind::Duplicate:
+            cb = callbacks_.onDuplicateSelection;
+            break;
+        case SelectionActionKind::Copy:
+            cb = callbacks_.onCopySelection;
+            break;
+        case SelectionActionKind::Paste:
+            cb = callbacks_.onPasteSelection;
+            break;
+        case SelectionActionKind::Delete:
+            cb = callbacks_.onDeleteSelection;
+            break;
+        case SelectionActionKind::SelectAll:
+            cb = callbacks_.onSelectAll;
+            break;
+        }
+        if (cb) {
+            cb();
+        }
+        break;
+    }
     case ControlKind::SizeReadout:
+    case ControlKind::SelectionReadout:
         break;
     }
 }

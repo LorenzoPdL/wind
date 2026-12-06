@@ -33,6 +33,8 @@ public:
     static HCURSOR Arrow();
     static HCURSOR Hand();
     static HCURSOR IBeam();
+    static HCURSOR Move();  // IDC_SIZEALL: over / dragging a Lasso selection
+    static HCURSOR Cross(); // IDC_CROSS: Lasso tool elsewhere on the canvas
     static HCURSOR NativePen();
 
     // True when the current Win32 mouse message was synthesized from pen/touch.

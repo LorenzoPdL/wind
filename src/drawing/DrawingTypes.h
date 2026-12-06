@@ -16,10 +16,11 @@ enum class ToolType {
     Arrow,
     Rectangle,
     Ellipse,
-    Eraser
+    Eraser,
+    Lasso
 };
 
-inline constexpr size_t kToolTypeCount = 7;
+inline constexpr size_t kToolTypeCount = 8;
 
 enum class BrushSize {
     Small = 0,
@@ -49,6 +50,8 @@ struct ToolState {
     bool canRedo = false;
     bool canClear = false;
     bool configOpen = false;
+    size_t selectedCount = 0; // strokes held by the Lasso selection
+    bool hasClipboard = false;  // the internal stroke clipboard has something to paste
 };
 
 struct Stroke {
@@ -77,8 +80,8 @@ inline D2D1_COLOR_F GetColorForTool(ToolType tool,
     D2D1_COLOR_F c = palette[static_cast<size_t>(idx)];
     if (tool == ToolType::Highlighter) {
         c.a = std::clamp(highlighterAlpha, 0.10f, 0.85f);
-    } else if (tool == ToolType::Eraser) {
-        c = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f);
+    } else if (tool == ToolType::Eraser || tool == ToolType::Lasso) {
+        c = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f); // removes or selects ink, never deposits it
     } else {
         c.a = 1.0f;
     }
@@ -99,6 +102,8 @@ inline float GetStrokeWidthPx(ToolType tool,
         return highlighterDips[static_cast<size_t>(s)] * scale;
     case ToolType::Eraser:
         return eraserDips[static_cast<size_t>(s)] * scale;
+    case ToolType::Lasso:
+        return 0.0f; // selects existing strokes; has no brush footprint
     case ToolType::Pen:
     case ToolType::Line:
     case ToolType::Arrow:

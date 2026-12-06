@@ -1267,8 +1267,18 @@ HCURSOR FreezeCanvas::GetToolCursor() const {
         // its native pen dot cursor cleanly without flickering.
         return CursorManager::Arrow();
     }
-    if (strokeEngine_.GetState().tool == ToolType::Eraser) {
+    const ToolType tool = strokeEngine_.GetState().tool;
+    if (tool == ToolType::Eraser) {
         return cursorManager_.GetEraserCursor();
+    }
+    if (tool == ToolType::Lasso) {
+        // Resolved live from the cursor position, so crossing the selection box
+        // edge or changing the selection updates it on the next WM_SETCURSOR.
+        const bool overSelection =
+            strokeEngine_.IsDraggingSelection() ||
+            (!strokeEngine_.IsSelecting() &&
+             strokeEngine_.IsPointInSelection(ScreenToCanvas(CurrentPointerScreenPos())));
+        return overSelection ? CursorManager::Move() : CursorManager::Cross();
     }
     return CursorManager::NativePen();
 }
@@ -1314,6 +1324,11 @@ POINT FreezeCanvas::CurrentPointerScreenPos() const {
         return pt;
     }
     return POINT{ (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2 };
+}
+
+D2D1_POINT_2F FreezeCanvas::ScreenToCanvas(POINT screenPt) const noexcept {
+    return D2D1::Point2F(static_cast<float>(screenPt.x - activeMonitor_.bounds.left),
+                         static_cast<float>(screenPt.y - activeMonitor_.bounds.top));
 }
 
 void FreezeCanvas::UpdateEraserCursorAndOverlay() {
@@ -1435,6 +1450,9 @@ bool FreezeCanvas::Undo() {
     EndScaledCursorIfIdle(); // undo mid-drag drops the stroke in progress
     const bool ok = FlushPendingRender(false);
     NotifyStateChanged();
+    if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+        RequestCursorRefresh();
+    }
     return ok;
 }
 
@@ -1448,6 +1466,9 @@ bool FreezeCanvas::Redo() {
     EndScaledCursorIfIdle();
     const bool ok = FlushPendingRender(false);
     NotifyStateChanged();
+    if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+        RequestCursorRefresh();
+    }
     return ok;
 }
 
@@ -1461,11 +1482,83 @@ bool FreezeCanvas::ClearAll() {
     EndScaledCursorIfIdle();
     const bool ok = FlushPendingRender(false);
     NotifyStateChanged();
+    if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+        RequestCursorRefresh();
+    }
     return ok;
 }
 
 size_t FreezeCanvas::GetStrokeCount() const noexcept {
     return strokeEngine_.GetStrokeCount();
+}
+
+bool FreezeCanvas::FinishSelectionEdit(bool changed) {
+    if (!changed) {
+        return false;
+    }
+    EndScaledCursorIfIdle();
+    FlushPendingRender(false);
+    NotifyStateChanged();
+    RequestCursorRefresh(); // the pointer may now be over (or off) the selection box
+    return true;
+}
+
+bool FreezeCanvas::DuplicateSelection() {
+    return active_ && FinishSelectionEdit(strokeEngine_.DuplicateSelection());
+}
+
+bool FreezeCanvas::CopySelection() {
+    return active_ && FinishSelectionEdit(strokeEngine_.CopySelection());
+}
+
+bool FreezeCanvas::CutSelection() {
+    return active_ && FinishSelectionEdit(strokeEngine_.CutSelection());
+}
+
+bool FreezeCanvas::PasteSelection(bool atCursor) {
+    if (!active_ || !strokeEngine_.HasClipboard()) {
+        return false;
+    }
+    if (strokeEngine_.GetState().tool != ToolType::Lasso) {
+        SetTool(ToolType::Lasso); // pasted strokes arrive selected, ready to drag
+    }
+    D2D1_POINT_2F target{};
+    bool useTarget = false;
+    if (atCursor) {
+        const POINT pt = CurrentPointerScreenPos();
+        if (PtInRect(&activeMonitor_.bounds, pt) && !IsPointOverUi(pt)) {
+            target = ScreenToCanvas(pt);
+            useTarget = true;
+        }
+    }
+    return FinishSelectionEdit(strokeEngine_.PasteClipboard(useTarget ? &target : nullptr));
+}
+
+bool FreezeCanvas::DeleteSelection() {
+    return active_ && FinishSelectionEdit(strokeEngine_.DeleteSelection());
+}
+
+bool FreezeCanvas::SelectAllStrokes() {
+    if (!active_) {
+        return false;
+    }
+    if (strokeEngine_.GetState().tool != ToolType::Lasso) {
+        SetTool(ToolType::Lasso);
+    }
+    return FinishSelectionEdit(strokeEngine_.SelectAll());
+}
+
+bool FreezeCanvas::ClearSelection() {
+    return active_ && FinishSelectionEdit(strokeEngine_.ClearSelection());
+}
+
+bool FreezeCanvas::HasSelection() const noexcept {
+    return active_ && strokeEngine_.HasSelection();
+}
+
+bool FreezeCanvas::NudgeSelection(float dxDip, float dyDip) {
+    const float scale = activeMonitor_.IsValid() ? activeMonitor_.ScaleX() : 1.0f;
+    return active_ && FinishSelectionEdit(strokeEngine_.NudgeSelection(dxDip * scale, dyDip * scale));
 }
 
 bool FreezeCanvas::HasPendingRender() const noexcept {
@@ -1483,9 +1576,7 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency) {
     if (!active_ || !graphics_ || !inkTarget_ || !swapChain_) {
         return false;
     }
-    const bool prevCanUndo = strokeEngine_.GetState().canUndo;
-    const bool prevCanRedo = strokeEngine_.GetState().canRedo;
-    const bool prevCanClear = strokeEngine_.GetState().canClear;
+    const ToolState prev = strokeEngine_.GetState();
 
     const DirtyUpdate update =
         strokeEngine_.FlushToInkTarget(graphics_->GetD2DFactory(), inkTarget_.Get());
@@ -1507,7 +1598,8 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency) {
     }
 
     const ToolState& now = strokeEngine_.GetState();
-    if (now.canUndo != prevCanUndo || now.canRedo != prevCanRedo || now.canClear != prevCanClear) {
+    if (now.canUndo != prev.canUndo || now.canRedo != prev.canRedo || now.canClear != prev.canClear ||
+        now.selectedCount != prev.selectedCount || now.hasClipboard != prev.hasClipboard) {
         NotifyStateChanged();
     }
     return ok;
@@ -1881,8 +1973,9 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
         const float pressure = ExtractPenPressure(penInfo);
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
         lastPointerPos_ = pt;
-        strokeEngine_.BeginStroke(pt, shiftHeld, pressure);
+        strokeEngine_.BeginStroke(pt, shiftHeld, pressure, altHeld);
         return true;
     }
 
@@ -1966,6 +2059,9 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
             activePenId_ = 0;
             strokeEngine_.EndStroke(pt, shiftHeld, pressure);
             NotifyStateChanged();
+            if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+                RequestCursorRefresh();
+            }
         }
         if (gotInfo) {
             UpdatePenInvertedState(penInfo);
@@ -2326,11 +2422,20 @@ bool FreezeCanvas::HandleKey(UINT msg, WPARAM wParam, LPARAM lParam) {
         // While the config panel records a hotkey or edits a field, its keys
         // (Escape included, which cancels there) are never intercepted here.
         if (vk == VK_ESCAPE && !uiCapturingInput_) {
-            InvokeDismiss();
+            // Esc first drops a Lasso selection (or aborts its drag); only an
+            // Esc with nothing selected dismisses the freeze.
+            if (!ClearSelection()) {
+                InvokeDismiss();
+            }
             return true;
         }
         if (!active_) {
             return false;
+        }
+        if (vk == VK_MENU && strokeEngine_.GetState().tool == ToolType::Lasso) {
+            // Alt is the Lasso clone modifier; a lone Alt press / release must
+            // not reach DefWindowProc, which would arm keyboard menu mode.
+            return true;
         }
         if (vk == VK_SHIFT && strokeEngine_.IsDrawing()) {
             strokeEngine_.AddStrokePoint(lastPointerPos_, true);
@@ -2349,6 +2454,9 @@ bool FreezeCanvas::HandleKey(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (vk == VK_SHIFT && strokeEngine_.IsDrawing()) {
                 strokeEngine_.AddStrokePoint(lastPointerPos_, false);
+                return true;
+            }
+            if (vk == VK_MENU && strokeEngine_.GetState().tool == ToolType::Lasso) {
                 return true;
             }
         }
@@ -2399,6 +2507,69 @@ bool FreezeCanvas::DispatchKeyShortcut(UINT vk, bool isRepeat) {
     if (MatchesActionKey(config_.hotkeyToggleConfig, vk, mods)) {
         if (!isRepeat) {
             InvokeToggleConfig();
+        }
+        return true;
+    }
+    // Built-in Lasso shortcuts come last so user-configured binds always win.
+    return DispatchSelectionShortcut(vk, mods, isRepeat);
+}
+
+bool FreezeCanvas::DispatchSelectionShortcut(UINT vk, UINT mods, bool isRepeat) {
+    if (strokeEngine_.IsDrawing()) {
+        return false;
+    }
+    const bool lasso = strokeEngine_.GetState().tool == ToolType::Lasso;
+    if (mods == MOD_CONTROL) {
+        switch (vk) {
+        case 'C':
+            if (!isRepeat) {
+                CopySelection();
+            }
+            return true;
+        case 'X':
+            if (!isRepeat) {
+                CutSelection();
+            }
+            return true;
+        case 'V':
+            if (!isRepeat) {
+                PasteSelection(/*atCursor=*/true);
+            }
+            return true;
+        case 'D':
+            if (!isRepeat) {
+                DuplicateSelection();
+            }
+            return true;
+        case 'A':
+            if (!lasso) {
+                return false;
+            }
+            if (!isRepeat) {
+                SelectAllStrokes();
+            }
+            return true;
+        default:
+            return false;
+        }
+    }
+    const bool hasSelection = strokeEngine_.HasSelection();
+    if (mods == 0 && (vk == VK_DELETE || vk == VK_BACK) && hasSelection) {
+        if (!isRepeat) {
+            DeleteSelection();
+        }
+        return true;
+    }
+    if ((mods == 0 || mods == MOD_SHIFT) && hasSelection &&
+        (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN)) {
+        const float step = (mods == MOD_SHIFT) ? 10.0f : 1.0f; // auto-repeat keeps nudging
+        NudgeSelection(vk == VK_LEFT ? -step : (vk == VK_RIGHT ? step : 0.0f),
+                       vk == VK_UP ? -step : (vk == VK_DOWN ? step : 0.0f));
+        return true;
+    }
+    if (mods == 0 && vk == 'L') {
+        if (!isRepeat) {
+            SetTool(ToolType::Lasso);
         }
         return true;
     }
@@ -2517,16 +2688,17 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             SetCapture(hwnd_);
             const bool shiftHeld = (wParam & MK_SHIFT) != 0;
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0; // Lasso: Alt+drag clones
             if (scaledCursorActive_) {
                 // Scaled hover (or a stale drag from a lost button-up): the
                 // click lands at the software cursor (the hidden OS cursor is
                 // pinned under it), so the stroke starts there with zero jump.
                 lastPointerPos_ = virtualPos_;
-                strokeEngine_.BeginStroke(virtualPos_, shiftHeld);
+                strokeEngine_.BeginStroke(virtualPos_, shiftHeld, -1.0f, altHeld);
             } else {
                 lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                 static_cast<float>(GET_Y_LPARAM(lParam)));
-                strokeEngine_.BeginStroke(lastPointerPos_, shiftHeld);
+                strokeEngine_.BeginStroke(lastPointerPos_, shiftHeld, -1.0f, altHeld);
                 // 1.00x, pen/touch, or "Always" hook mode keeps the native cursor
                 // and WM_MOUSEMOVE (speedHook_ already scales OS motion).
                 if (IsScaledSensitivity() && !penOrTouch && !speedHook_.IsRunning()) {
@@ -2638,6 +2810,9 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (wasDrawing) {
             NotifyStateChanged();
+            if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+                RequestCursorRefresh(); // the selection box moved or changed under the cursor
+            }
             return 0;
         }
         break;
@@ -2654,6 +2829,9 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 } else {
                     strokeEngine_.CancelActiveStroke();
                     NotifyStateChanged();
+                    if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+                        RequestCursorRefresh();
+                    }
                 }
                 return 0;
             }
@@ -2744,6 +2922,9 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (drawing) {
             strokeEngine_.CancelActiveStroke();
             NotifyStateChanged();
+            if (strokeEngine_.GetState().tool == ToolType::Lasso) {
+                RequestCursorRefresh();
+            }
         }
         return 0;
     }

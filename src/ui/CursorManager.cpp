@@ -119,6 +119,16 @@ HCURSOR CursorManager::IBeam() {
     return cached ? cached : Arrow();
 }
 
+HCURSOR CursorManager::Move() {
+    static const HCURSOR cached = LoadCursorW(nullptr, IDC_SIZEALL);
+    return cached ? cached : Arrow();
+}
+
+HCURSOR CursorManager::Cross() {
+    static const HCURSOR cached = LoadCursorW(nullptr, IDC_CROSS);
+    return cached ? cached : Arrow();
+}
+
 HCURSOR CursorManager::NativePen() {
     static const HCURSOR cached = []() -> HCURSOR {
         // OCR_PEN (32631): native Windows pen cursor (e.g. aero_pen.cur),

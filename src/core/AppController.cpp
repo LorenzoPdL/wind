@@ -355,6 +355,31 @@ bool AppController::Initialize(HINSTANCE hInstance)
             canvas_.ClearAll();
         }
     };
+    toolboxCallbacks.onDuplicateSelection = [this] {
+        if (canvasInitialized_) {
+            canvas_.DuplicateSelection();
+        }
+    };
+    toolboxCallbacks.onCopySelection = [this] {
+        if (canvasInitialized_) {
+            canvas_.CopySelection();
+        }
+    };
+    toolboxCallbacks.onPasteSelection = [this] {
+        if (canvasInitialized_) {
+            canvas_.PasteSelection(/*atCursor=*/false); // the cursor is on the toolbox
+        }
+    };
+    toolboxCallbacks.onDeleteSelection = [this] {
+        if (canvasInitialized_) {
+            canvas_.DeleteSelection();
+        }
+    };
+    toolboxCallbacks.onSelectAll = [this] {
+        if (canvasInitialized_) {
+            canvas_.SelectAllStrokes();
+        }
+    };
     toolboxCallbacks.onToggleConfig = [this] { ToggleConfigPanel(false, ConfigTab::Brush); };
     toolboxCallbacks.onConfigChanged = [this](const AppConfig& updated) {
         ApplyConfig(updated, false);
@@ -947,8 +972,8 @@ LRESULT AppController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             } else if (IsConfigPanelOpen()) {
                 configPanel_.Dismiss();
                 SyncToolboxState();
-            } else {
-                DeactivateFreeze();
+            } else if (!(canvasInitialized_ && canvas_.ClearSelection())) {
+                DeactivateFreeze(); // Esc with nothing selected
             }
         } else if (IsToggleHotkeyId(hotkeyId) && !menuOpen_) {
             ActivateFreeze();

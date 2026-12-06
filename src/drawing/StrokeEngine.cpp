@@ -76,6 +76,26 @@ constexpr float kVirtualCursorPad = 2.0f;
 constexpr D2D1_COLOR_F kCursorRimColor{ 0.0f, 0.0f, 0.0f, 0.9f };
 constexpr D2D1_COLOR_F kCursorCoreColor{ 1.0f, 1.0f, 1.0f, 1.0f };
 
+// Lasso selection (DIP, scaled by the monitor DPI).
+constexpr float kSelectClickTravelDip = 6.0f; // drags shorter than this are clicks
+constexpr float kSelectPickRadiusDip = 6.0f;  // click-select tolerance around the cursor
+constexpr float kLassoPointSpacingDip = 1.5f;
+constexpr float kDuplicateOffsetDip = 16.0f;  // Ctrl+D / paste step
+constexpr float kSelectionBoxPadDip = 4.0f;
+constexpr float kSelectionBoxRadiusDip = 5.0f;
+constexpr float kSelectionBorderDip = 1.5f;
+constexpr float kSelectionHaloDip = 3.5f;
+constexpr float kSelectionCornerArmDip = 11.0f;
+constexpr float kSelectionCornerWidthDip = 3.0f;
+constexpr float kLassoLineDip = 1.5f;
+constexpr float kSelectionTintAlpha = 0.07f;
+constexpr float kLassoFillAlpha = 0.10f;
+constexpr std::array<float, 2> kSelectionDashPattern{ 4.0f, 3.0f }; // in line widths
+constexpr D2D1_COLOR_F kSelectionAccent{ 0.039f, 0.518f, 1.0f, 1.0f }; // #0A84FF
+constexpr D2D1_COLOR_F kSelectionGlow{ 0.392f, 0.824f, 1.0f, 1.0f };   // #64D2FF
+constexpr D2D1_COLOR_F kSelectionHalo{ 0.0f, 0.0f, 0.0f, 0.35f };
+constexpr D2D1_COLOR_F kLassoCore{ 1.0f, 1.0f, 1.0f, 0.95f };
+
 // ----------------------------------------------------------------------------
 // Geometry math
 // ----------------------------------------------------------------------------
@@ -526,16 +546,29 @@ void DrawFreehand(const DrawContext& dc, float width, bool smoothed, PointSpan p
     DrawSegments(dc, width, smoothed, pts, 0, pts.size() - 1, true);
 }
 
+// Arrowhead triangle {tip, left, right} pointing along the unit vector (ux, uy).
+std::array<D2D1_POINT_2F, 3> ArrowHeadTriangle(D2D1_POINT_2F tip, float ux, float uy, float headLen) noexcept
+{
+    const float halfBase = headLen * kArrowHeadHalfWidthRatio;
+    const D2D1_POINT_2F base = D2D1::Point2F(tip.x - ux * headLen, tip.y - uy * headLen);
+    return { tip, D2D1::Point2F(base.x - uy * halfBase, base.y + ux * halfBase),
+             D2D1::Point2F(base.x + uy * halfBase, base.y - ux * halfBase) };
+}
+
+// Head length of an arrow whose shaft is `len` long; two heads share the
+// length so they never overlap on a short arrow.
+float ClampedArrowHeadLength(float width, float dpiScale, float len, bool doubleHeaded) noexcept
+{
+    return std::min(ArrowHeadLength(width, dpiScale), doubleHeaded ? len * 0.5f : len);
+}
+
 // Solid filled arrowhead whose tip sits at `tip`, pointing along (ux, uy).
 void DrawArrowHead(const DrawContext& dc, float width, D2D1_POINT_2F tip, float ux, float uy, float headLen)
 {
     if (dc.factory == nullptr) {
         return;
     }
-    const float halfBase = headLen * kArrowHeadHalfWidthRatio;
-    const D2D1_POINT_2F base = D2D1::Point2F(tip.x - ux * headLen, tip.y - uy * headLen);
-    const D2D1_POINT_2F left = D2D1::Point2F(base.x - uy * halfBase, base.y + ux * halfBase);
-    const D2D1_POINT_2F right = D2D1::Point2F(base.x + uy * halfBase, base.y - ux * halfBase);
+    const auto [apex, left, right] = ArrowHeadTriangle(tip, ux, uy, headLen);
 
     ComPtr<ID2D1PathGeometry> head;
     HRESULT hr = dc.factory->CreatePathGeometry(&head);
@@ -544,7 +577,7 @@ void DrawArrowHead(const DrawContext& dc, float width, D2D1_POINT_2F tip, float 
         hr = head->Open(&sink);
     }
     if (SUCCEEDED(hr)) {
-        sink->BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
+        sink->BeginFigure(apex, D2D1_FIGURE_BEGIN_FILLED);
         sink->AddLine(left);
         sink->AddLine(right);
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -571,9 +604,7 @@ void DrawArrow(const DrawContext& dc, float width, D2D1_POINT_2F start, D2D1_POI
     }
     const float ux = dx / len;
     const float uy = dy / len;
-    // Two heads share the length so they never overlap on a short arrow.
-    const float maxHead = doubleHeaded ? len * 0.5f : len;
-    const float headLen = std::min(ArrowHeadLength(width, dc.dpiScale), maxHead);
+    const float headLen = ClampedArrowHeadLength(width, dc.dpiScale, len, doubleHeaded);
 
     // The shaft stops well inside each head so its round caps never poke past
     // either tip (the inset is >= 2.28 x width, the cap only 0.5 x width).
@@ -888,14 +919,10 @@ bool HitTestStroke(const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b, float eras
         if (len >= kDegenerateLength) {
             const float ux = dx / len;
             const float uy = dy / len;
-            const float maxHead = s.doubleArrow ? len * 0.5f : len;
-            const float headLen = std::min(ArrowHeadLength(s.width, dpiScale), maxHead);
-            const float halfBase = headLen * kArrowHeadHalfWidthRatio;
+            const float headLen = ClampedArrowHeadLength(s.width, dpiScale, len, s.doubleArrow);
             const auto testHead = [&](D2D1_POINT_2F hTip, float hx, float hy) {
-                const D2D1_POINT_2F base = D2D1::Point2F(hTip.x - hx * headLen, hTip.y - hy * headLen);
-                const D2D1_POINT_2F left = D2D1::Point2F(base.x - hy * halfBase, base.y + hx * halfBase);
-                const D2D1_POINT_2F right = D2D1::Point2F(base.x + hy * halfBase, base.y - hx * halfBase);
-                return SegmentHitsTriangle(a, b, hTip, left, right, hitRadiusSq);
+                const auto [apex, left, right] = ArrowHeadTriangle(hTip, hx, hy, headLen);
+                return SegmentHitsTriangle(a, b, apex, left, right, hitRadiusSq);
             };
             if (testHead(tip, ux, uy)) {
                 return true;
@@ -1007,6 +1034,183 @@ bool HitTestStroke(const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b, float eras
     return SegmentToSegmentDistSq(a, b, Mid(pts[n - 1], pts[n]), pts[n]) <= hitRadiusSq;
 }
 
+// ----------------------------------------------------------------------------
+// Lasso hit testing
+// ----------------------------------------------------------------------------
+
+// Even-odd rule, matching how the lasso fill is drawn (D2D1_FILL_MODE_ALTERNATE),
+// so a self-crossing loop selects exactly the regions it visibly shades.
+bool PointInPolygon(D2D1_POINT_2F p, PointSpan poly) noexcept
+{
+    if (poly.size() < 3) {
+        return false;
+    }
+    bool inside = false;
+    for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+        const D2D1_POINT_2F a = poly[i];
+        const D2D1_POINT_2F b = poly[j];
+        if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+bool PointInRect(D2D1_POINT_2F p, const D2D1_RECT_F& r) noexcept
+{
+    return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
+}
+
+// True when `line` (closed: last vertex joins the first) has a vertex inside
+// the implicitly closed lasso polygon or crosses one of its edges.
+bool PolylineTouchesPolygon(PointSpan line, bool closed, PointSpan poly, const D2D1_RECT_F& polyBox) noexcept
+{
+    for (const D2D1_POINT_2F& p : line) {
+        if (PointInRect(p, polyBox) && PointInPolygon(p, poly)) {
+            return true;
+        }
+    }
+    if (line.size() < 2 || poly.size() < 2) {
+        return false;
+    }
+    const size_t segments = closed ? line.size() : line.size() - 1;
+    for (size_t i = 0; i < segments; ++i) {
+        const D2D1_POINT_2F a = line[i];
+        const D2D1_POINT_2F b = line[(i + 1) % line.size()];
+        if (std::max(a.x, b.x) < polyBox.left || std::min(a.x, b.x) > polyBox.right ||
+            std::max(a.y, b.y) < polyBox.top || std::min(a.y, b.y) > polyBox.bottom) {
+            continue;
+        }
+        for (size_t k = 0; k < poly.size(); ++k) {
+            if (SegmentsIntersect(a, b, poly[k], poly[(k + 1) % poly.size()])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Freehand centerline as BuildSmoothedPath() draws it (leading line, four
+// samples per quadratic piece, tail); raw strokes are their own polyline.
+void FlattenFreehand(PointSpan pts, bool smoothed, std::vector<D2D1_POINT_2F>& out)
+{
+    out.clear();
+    if (pts.size() <= 2 || !smoothed) {
+        out.assign(pts.begin(), pts.end());
+        return;
+    }
+    const size_t n = pts.size() - 1;
+    out.reserve(n * 4 + 2);
+    out.push_back(pts[0]);
+    out.push_back(Mid(pts[0], pts[1]));
+    for (size_t k = 1; k < n; ++k) {
+        const D2D1_POINT_2F q0 = Mid(pts[k - 1], pts[k]);
+        const D2D1_POINT_2F q2 = Mid(pts[k], pts[k + 1]);
+        for (int step = 1; step <= 4; ++step) {
+            out.push_back(EvalQuadratic(q0, pts[k], q2, static_cast<float>(step) * 0.25f));
+        }
+    }
+    out.push_back(pts[n]);
+}
+
+// Closed outline of a Rectangle (with its rounded corners) or an Ellipse.
+void FlattenBoxShape(const Stroke& s, std::vector<D2D1_POINT_2F>& out)
+{
+    out.clear();
+    const D2D1_RECT_F r = NormalizedRect(s.points.front(), s.points.back());
+    const auto arc = [&out](D2D1_POINT_2F c, float rx, float ry, float fromDeg, int steps, float sweepDeg) {
+        for (int i = 0; i <= steps; ++i) {
+            const float a = (fromDeg + sweepDeg * static_cast<float>(i) / static_cast<float>(steps)) *
+                            (std::numbers::pi_v<float> / 180.0f);
+            out.push_back(D2D1::Point2F(c.x + rx * std::cos(a), c.y + ry * std::sin(a)));
+        }
+    };
+    if (s.tool == ToolType::Ellipse) {
+        arc(D2D1::Point2F((r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f), (r.right - r.left) * 0.5f,
+            (r.bottom - r.top) * 0.5f, 0.0f, 47, 360.0f * 47.0f / 48.0f);
+        return;
+    }
+    const float radius = (s.cornerRadius > kMinCornerRadius)
+                             ? std::min(s.cornerRadius, std::min(r.right - r.left, r.bottom - r.top) * 0.5f)
+                             : 0.0f;
+    if (radius <= 0.0f) {
+        out = { D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.top), D2D1::Point2F(r.right, r.bottom),
+                D2D1::Point2F(r.left, r.bottom) };
+        return;
+    }
+    arc(D2D1::Point2F(r.right - radius, r.top + radius), radius, radius, -90.0f, 4, 90.0f);
+    arc(D2D1::Point2F(r.right - radius, r.bottom - radius), radius, radius, 0.0f, 4, 90.0f);
+    arc(D2D1::Point2F(r.left + radius, r.bottom - radius), radius, radius, 90.0f, 4, 90.0f);
+    arc(D2D1::Point2F(r.left + radius, r.top + radius), radius, radius, 180.0f, 4, 90.0f);
+}
+
+// A stroke is lassoed when any part of its rendered geometry lies inside the
+// loop or crosses it. Filled areas (shape fills, arrowheads) also count when
+// the loop lies entirely inside them.
+bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, PointSpan poly, const D2D1_RECT_F& polyBox,
+                          std::vector<D2D1_POINT_2F>& scratch)
+{
+    if (s.tool == ToolType::Eraser || s.points.empty() || poly.empty()) {
+        return false;
+    }
+    if (!RectsIntersect(CachedBounds(s, dpiScale), Inflate(polyBox, 1.0f))) {
+        return false;
+    }
+    const auto& pts = s.points;
+    switch (s.tool) {
+    case ToolType::Pen:
+    case ToolType::Highlighter:
+        FlattenFreehand(pts, s.smoothed, scratch);
+        return PolylineTouchesPolygon(scratch, false, poly, polyBox);
+    case ToolType::Line: {
+        const std::array<D2D1_POINT_2F, 2> line{ pts.front(), pts.back() };
+        return PolylineTouchesPolygon(line, false, poly, polyBox);
+    }
+    case ToolType::Arrow: {
+        const std::array<D2D1_POINT_2F, 2> shaft{ pts.front(), pts.back() };
+        if (PolylineTouchesPolygon(shaft, false, poly, polyBox)) {
+            return true;
+        }
+        const float dx = shaft[1].x - shaft[0].x;
+        const float dy = shaft[1].y - shaft[0].y;
+        const float len = std::hypot(dx, dy);
+        if (len < kDegenerateLength) {
+            return false;
+        }
+        const float headLen = ClampedArrowHeadLength(s.width, dpiScale, len, s.doubleArrow);
+        const auto headTouches = [&](D2D1_POINT_2F tip, float ux, float uy) {
+            const std::array<D2D1_POINT_2F, 3> head = ArrowHeadTriangle(tip, ux, uy, headLen);
+            return PolylineTouchesPolygon(head, true, poly, polyBox) || PointInPolygon(poly.front(), head);
+        };
+        return headTouches(shaft[1], dx / len, dy / len) ||
+               (s.doubleArrow && headTouches(shaft[0], -dx / len, -dy / len));
+    }
+    case ToolType::Rectangle:
+    case ToolType::Ellipse:
+        FlattenBoxShape(s, scratch);
+        return PolylineTouchesPolygon(scratch, true, poly, polyBox) ||
+               (s.filled && PointInPolygon(poly.front(), scratch));
+    case ToolType::Eraser:
+    case ToolType::Lasso:
+    default:
+        return false;
+    }
+}
+
+D2D1_RECT_F OffsetRect(const D2D1_RECT_F& r, float dx, float dy) noexcept
+{
+    return D2D1::RectF(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+}
+
+void TranslateStroke(Stroke& s, float dx, float dy, float dpiScale) noexcept
+{
+    for (D2D1_POINT_2F& p : s.points) {
+        p.x += dx;
+        p.y += dy;
+    }
+    s.bounds = ComputeStrokeBounds(s, dpiScale);
+}
+
 // Eraser strokes replace ink with transparent pixels: PRIMITIVE_BLEND_COPY with
 // per-primitive AA yields dst * (1 - coverage), i.e. DESTINATION_OUT with
 // smooth edges. Everything else uses normal SOURCE_OVER.
@@ -1091,6 +1295,14 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     needsReplay_ = false;
     hasReplayRegion_ = false;
 
+    selectedIndices_.clear();
+    selectionDrag_ = SelectionDrag::None;
+    selectionHidden_ = false;
+    selectionOverlayValid_ = false;
+    lassoPoints_.clear();
+    clipboardStrokes_.clear();
+    pasteSerial_ = 0;
+
     pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     hasPendingDirty_ = false;
     pendingFullRedraw_ = false;
@@ -1110,7 +1322,10 @@ void StrokeEngine::PauseSession()
     // Drop any unfinished drag (restoring uncommitted whole-stroke removals),
     // clear transient bounds/cursor state, and keep completedStrokes_ +
     // undoStack_ + redoStack_ intact in CPU RAM with zero GPU references.
+    // The stroke clipboard survives, so copy / paste works across freezes.
     DiscardActiveStroke();
+    selectedIndices_.clear();
+    selectionOverlayValid_ = false;
     canvasWidth_ = 0;
     canvasHeight_ = 0;
 
@@ -1150,6 +1365,12 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     shiftHeld_ = false;
     flushedSegments_ = 0;
 
+    selectedIndices_.clear();
+    selectionDrag_ = SelectionDrag::None;
+    selectionHidden_ = false;
+    selectionOverlayValid_ = false;
+    lassoPoints_.clear();
+
     pendingCommits_.clear();
     pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     hasPendingDirty_ = false;
@@ -1173,10 +1394,16 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     for (std::vector<HistoryAction>* stack : { &undoStack_, &redoStack_ }) {
         for (HistoryAction& action : *stack) {
             refresh(action.stroke);
+            for (Stroke& stroke : action.strokes) {
+                refresh(stroke);
+            }
             for (RemovedStroke& removed : action.removed) {
                 refresh(removed.stroke);
             }
         }
+    }
+    for (Stroke& stroke : clipboardStrokes_) {
+        refresh(stroke);
     }
 
     hasReplayRegion_ = false;
@@ -1194,6 +1421,8 @@ void StrokeEngine::ClearDeviceResources()
     styleFactory_.Reset();
     dashedStrokeStyle_.Reset();
     dashFactory_.Reset();
+    selectionDashStyle_.Reset();
+    selectionDashFactory_.Reset();
     // A recreated ink target starts blank: rebuild it from the vector history.
     if (!completedStrokes_.empty() || flushedSegments_ > 0) {
         needsReplay_ = true;
@@ -1210,8 +1439,13 @@ void StrokeEngine::SetTool(ToolType tool)
     if (tool == state_.tool) {
         return;
     }
-    if (drawing_) {
+    if (selectionDrag_ != SelectionDrag::None) {
+        EndSelectionDrag(dragCurrent_, dragShift_); // keep the user's move / clone
+    } else if (drawing_) {
         EndStroke(currentPoint_, shiftHeld_); // keep the user's work
+    }
+    if (!selectedIndices_.empty()) {
+        SetSelection({}); // a selection only exists under the Lasso tool
     }
     state_.tool = tool;
     RefreshEraserRing();    // removes the ghost ring when leaving the eraser
@@ -1263,17 +1497,24 @@ const AppConfig& StrokeEngine::GetConfig() const noexcept
 // Pointer ingestion (records only; never renders)
 // ============================================================================
 
-void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure, bool altHeld)
 {
     if (!IsFinitePoint(pt)) {
         return; // a NaN / inf sample would poison bounds, dirty rects and hit tests
     }
-    if (drawing_) {
-        EndStroke(currentPoint_, shiftHeld_, activeHasPressure_ ? lastPressure_ : -1.0f); // missed button-up: commit
+    // Missed button-up: commit whatever drag was in progress.
+    if (selectionDrag_ != SelectionDrag::None) {
+        EndSelectionDrag(dragCurrent_, dragShift_);
+    } else if (drawing_) {
+        EndStroke(currentPoint_, shiftHeld_, activeHasPressure_ ? lastPressure_ : -1.0f);
     }
     TrackCursorDuringStroke(pt);
 
     const ToolType tool = state_.tool;
+    if (tool == ToolType::Lasso) {
+        BeginSelectionDrag(pt, shiftHeld, altHeld);
+        return;
+    }
     if (tool == ToolType::Eraser && config_.eraserWholeStroke) {
         // Full-trace eraser: swipe across any visible ink stroke to remove the
         // whole trace cleanly (undoable / redoable as one history entry).
@@ -1349,7 +1590,14 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
 
 void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
 {
-    if (!drawing_ || !IsFinitePoint(pt)) {
+    if (!IsFinitePoint(pt)) {
+        return;
+    }
+    if (selectionDrag_ != SelectionDrag::None) {
+        UpdateSelectionDrag(pt, shiftHeld);
+        return;
+    }
+    if (!drawing_) {
         return;
     }
     TrackCursorDuringStroke(pt);
@@ -1382,6 +1630,10 @@ void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressu
 
 void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
 {
+    if (selectionDrag_ != SelectionDrag::None) {
+        EndSelectionDrag(IsFinitePoint(pt) ? pt : dragCurrent_, shiftHeld);
+        return;
+    }
     if (!drawing_) {
         return;
     }
@@ -1506,7 +1758,7 @@ void StrokeEngine::SetVirtualCursor(D2D1_POINT_2F pt, bool visible)
 
 bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
 {
-    if (drawing_) {
+    if (IsDrawing()) {
         // Undo mid-drag drops only the stroke in progress.
         DiscardActiveStroke();
         if (inkTarget != nullptr) {
@@ -1522,21 +1774,38 @@ bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
         return false;
     }
 
+    SetSelection({}); // indices are about to shift
     HistoryAction action = std::move(undoStack_.back());
     undoStack_.pop_back();
-    if (action.kind == HistoryAction::Kind::AddStroke) {
+    switch (action.kind) {
+    case HistoryAction::Kind::AddStroke:
         if (!completedStrokes_.empty()) {
             action.stroke = std::move(completedStrokes_.back());
             completedStrokes_.pop_back();
             RequestRegionReplay(CachedBounds(action.stroke, dpiScale_));
         }
-    } else {
+        break;
+    case HistoryAction::Kind::AddStrokes: {
+        const size_t n = std::min(action.count, completedStrokes_.size());
+        const auto first = completedStrokes_.end() - static_cast<std::ptrdiff_t>(n);
+        action.strokes.assign(std::make_move_iterator(first), std::make_move_iterator(completedStrokes_.end()));
+        completedStrokes_.erase(first, completedStrokes_.end());
+        for (const Stroke& stroke : action.strokes) {
+            RequestRegionReplay(CachedBounds(stroke, dpiScale_));
+        }
+        break;
+    }
+    case HistoryAction::Kind::EraseStrokes:
         // Re-insert erased strokes in reverse order to restore exact Z-order.
         for (auto it = action.removed.rbegin(); it != action.removed.rend(); ++it) {
             const size_t pos = std::min(it->index, completedStrokes_.size());
             completedStrokes_.insert(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(pos), it->stroke);
             RequestRegionReplay(CachedBounds(it->stroke, dpiScale_));
         }
+        break;
+    case HistoryAction::Kind::MoveStrokes:
+        TranslateStrokes(action.indices, -action.dx, -action.dy, true);
+        break;
     }
     redoStack_.push_back(std::move(action));
     SyncHistoryFlags();
@@ -1557,19 +1826,29 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
     if (redoStack_.empty()) {
         return false;
     }
-    if (drawing_) {
+    if (IsDrawing()) {
         DiscardActiveStroke();
     }
+    SetSelection({}); // indices are about to shift
 
     HistoryAction action = std::move(redoStack_.back());
     redoStack_.pop_back();
-    if (action.kind == HistoryAction::Kind::AddStroke) {
+    switch (action.kind) {
+    case HistoryAction::Kind::AddStroke:
         // Region replay (not a plain draw on top) keeps exact layering, e.g.
         // a redone eraser stroke over translucent highlighter.
         RequestRegionReplay(CachedBounds(action.stroke, dpiScale_));
         completedStrokes_.push_back(std::move(action.stroke));
         action.stroke = Stroke{};
-    } else {
+        break;
+    case HistoryAction::Kind::AddStrokes:
+        for (Stroke& stroke : action.strokes) {
+            RequestRegionReplay(CachedBounds(stroke, dpiScale_));
+            completedStrokes_.push_back(std::move(stroke));
+        }
+        action.strokes.clear();
+        break;
+    case HistoryAction::Kind::EraseStrokes:
         // Re-apply removals in forward order (exact inverse of Undo's reverse insert).
         for (const RemovedStroke& item : action.removed) {
             if (item.index < completedStrokes_.size()) {
@@ -1577,6 +1856,10 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
                 completedStrokes_.erase(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(item.index));
             }
         }
+        break;
+    case HistoryAction::Kind::MoveStrokes:
+        TranslateStrokes(action.indices, action.dx, action.dy, true);
+        break;
     }
     undoStack_.push_back(std::move(action));
     SyncHistoryFlags();
@@ -1593,11 +1876,12 @@ bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarg
 
 bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
 {
-    if (!drawing_ && completedStrokes_.empty()) {
+    if (!IsDrawing() && completedStrokes_.empty()) {
         return false;
     }
 
     DiscardActiveStroke();
+    SetSelection({});
     completedStrokes_.clear();
     undoStack_.clear();
     redoStack_.clear();
@@ -1623,6 +1907,19 @@ bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
 DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
 {
     if (inkTarget != nullptr) {
+        if (hasReplayRegion_ && !pendingCommits_.empty() && !needsReplay_) {
+            // The region replay redraws every completed stroke it reaches,
+            // just-committed ones included; drawing those again on top would
+            // double-blend their edges (and any translucent ink). Rebuild them
+            // as part of the region instead.
+            for (const PendingCommit& pc : pendingCommits_) {
+                if (pc.strokeIndex < completedStrokes_.size()) {
+                    pendingReplayRegion_ =
+                        UnionRect(pendingReplayRegion_, CachedBounds(completedStrokes_[pc.strokeIndex], dpiScale_));
+                }
+            }
+            pendingCommits_.clear();
+        }
         if (needsReplay_) {
             ReplayAll(factory, inkTarget);
         } else {
@@ -1667,7 +1964,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
         return;
     }
     const bool showRing = state_.tool == ToolType::Eraser && cursorVisible_ && !hardwareEraserRing_;
-    if (!drawing_ && !showRing && !virtualCursorVisible_) {
+    if (!drawing_ && !showRing && !virtualCursorVisible_ && !selectionOverlayValid_) {
         return;
     }
 
@@ -1715,6 +2012,10 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
                 DrawRoundLine(dc, Mid(s.points[n - 1], s.points[n]), s.points[n], s.width, dc.style);
             }
         }
+    }
+
+    if (selectionOverlayValid_) {
+        DrawSelectionOverlay(baseFactory, canvasContext, brush.Get(), dc.style);
     }
 
     if (showRing) {
@@ -1778,12 +2079,611 @@ bool StrokeEngine::HasPendingUpdate() const noexcept
 
 bool StrokeEngine::IsDrawing() const noexcept
 {
-    return drawing_;
+    return drawing_ || selectionDrag_ != SelectionDrag::None;
 }
 
 size_t StrokeEngine::GetStrokeCount() const noexcept
 {
     return completedStrokes_.size();
+}
+
+// ============================================================================
+// Lasso selection
+// ============================================================================
+
+bool StrokeEngine::HasSelection() const noexcept
+{
+    return !selectedIndices_.empty();
+}
+
+size_t StrokeEngine::GetSelectedCount() const noexcept
+{
+    return selectedIndices_.size();
+}
+
+bool StrokeEngine::HasClipboard() const noexcept
+{
+    return !clipboardStrokes_.empty();
+}
+
+bool StrokeEngine::IsPointInSelection(D2D1_POINT_2F pt) const noexcept
+{
+    return !selectedIndices_.empty() && IsFinitePoint(pt) && PointInRect(pt, SelectionBox());
+}
+
+bool StrokeEngine::IsSelecting() const noexcept
+{
+    return selectionDrag_ != SelectionDrag::None;
+}
+
+bool StrokeEngine::IsDraggingSelection() const noexcept
+{
+    return selectionDrag_ == SelectionDrag::Move || selectionDrag_ == SelectionDrag::Clone;
+}
+
+bool StrokeEngine::SelectAll()
+{
+    if (IsSelecting()) {
+        CancelSelectionDrag();
+    }
+    SetTool(ToolType::Lasso); // commits any ink stroke in progress first
+    std::vector<size_t> all;
+    all.reserve(completedStrokes_.size());
+    for (size_t i = 0; i < completedStrokes_.size(); ++i) {
+        if (completedStrokes_[i].tool != ToolType::Eraser) {
+            all.push_back(i);
+        }
+    }
+    if (all == selectedIndices_) {
+        return false;
+    }
+    SetSelection(std::move(all));
+    return true;
+}
+
+bool StrokeEngine::ClearSelection()
+{
+    const bool dragging = selectionDrag_ != SelectionDrag::None;
+    const bool hadSelection = !selectedIndices_.empty();
+    CancelSelectionDrag();
+    if (hadSelection) {
+        SetSelection({});
+    }
+    return dragging || hadSelection;
+}
+
+bool StrokeEngine::NudgeSelection(float dx, float dy)
+{
+    dx = std::round(dx);
+    dy = std::round(dy);
+    if (selectedIndices_.empty() || IsSelecting() || !std::isfinite(dx) || !std::isfinite(dy) ||
+        (dx == 0.0f && dy == 0.0f)) {
+        return false;
+    }
+    TranslateStrokes(selectedIndices_, dx, dy, true);
+    HistoryAction action;
+    action.kind = HistoryAction::Kind::MoveStrokes;
+    action.indices = selectedIndices_;
+    action.dx = dx;
+    action.dy = dy;
+    PushHistory(std::move(action));
+    SetSelection(selectedIndices_); // re-derives the moved selection box
+    return true;
+}
+
+bool StrokeEngine::DuplicateSelection()
+{
+    if (selectedIndices_.empty() || IsSelecting()) {
+        return false;
+    }
+    // Step down-right, or back up / left on any axis that would leave the canvas.
+    const float step = std::round(kDuplicateOffsetDip * dpiScale_);
+    const float dx = (selectionBounds_.right + step > static_cast<float>(canvasWidth_)) ? -step : step;
+    const float dy = (selectionBounds_.bottom + step > static_cast<float>(canvasHeight_)) ? -step : step;
+    AppendStrokes(CopySelectedStrokes(), dx, dy);
+    return true;
+}
+
+bool StrokeEngine::CopySelection()
+{
+    if (selectedIndices_.empty()) {
+        return false;
+    }
+    clipboardStrokes_ = CopySelectedStrokes();
+    pasteSerial_ = 0;
+    SyncHistoryFlags();
+    return true;
+}
+
+bool StrokeEngine::CutSelection()
+{
+    return CopySelection() && DeleteSelection();
+}
+
+bool StrokeEngine::PasteClipboard(const D2D1_POINT_2F* targetCenter)
+{
+    if (clipboardStrokes_.empty()) {
+        return false;
+    }
+    if (IsSelecting()) {
+        CancelSelectionDrag();
+    }
+    SetTool(ToolType::Lasso); // commits any ink stroke in progress first
+
+    D2D1_RECT_F source = CachedBounds(clipboardStrokes_.front(), dpiScale_);
+    for (const Stroke& stroke : clipboardStrokes_) {
+        source = UnionRect(source, CachedBounds(stroke, dpiScale_));
+    }
+    const float w = static_cast<float>(canvasWidth_);
+    const float h = static_cast<float>(canvasHeight_);
+    float dx = 0.0f;
+    float dy = 0.0f;
+    if (targetCenter != nullptr && IsFinitePoint(*targetCenter) && targetCenter->x >= 0.0f &&
+        targetCenter->y >= 0.0f && targetCenter->x <= w && targetCenter->y <= h) {
+        dx = targetCenter->x - (source.left + source.right) * 0.5f;
+        dy = targetCenter->y - (source.top + source.bottom) * 0.5f;
+        pasteSerial_ = 0;
+    } else {
+        ++pasteSerial_;
+        dx = dy = kDuplicateOffsetDip * dpiScale_ * static_cast<float>(pasteSerial_);
+    }
+    // Keep the group on the canvas; when it is larger, its top-left wins.
+    if (w > 0.0f && h > 0.0f) {
+        dx = std::max(std::min(dx, w - source.right), -source.left);
+        dy = std::max(std::min(dy, h - source.bottom), -source.top);
+    }
+    AppendStrokes(clipboardStrokes_, std::round(dx), std::round(dy));
+    return true;
+}
+
+bool StrokeEngine::DeleteSelection()
+{
+    if (IsSelecting()) {
+        CancelSelectionDrag();
+    }
+    if (selectedIndices_.empty()) {
+        return false;
+    }
+    const std::vector<size_t> indices = selectedIndices_;
+    SetSelection({});
+    HistoryAction action;
+    action.kind = HistoryAction::Kind::EraseStrokes;
+    action.removed.reserve(indices.size());
+    for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+        if (*it >= completedStrokes_.size()) {
+            continue;
+        }
+        RequestRegionReplay(CachedBounds(completedStrokes_[*it], dpiScale_));
+        RemovedStroke item;
+        item.index = *it;
+        item.stroke = std::move(completedStrokes_[*it]);
+        completedStrokes_.erase(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(*it));
+        action.removed.push_back(std::move(item));
+    }
+    PushHistory(std::move(action));
+    return true;
+}
+
+void StrokeEngine::BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool altHeld)
+{
+    dragStart_ = pt;
+    dragCurrent_ = pt;
+    dragTravel_ = 0.0f;
+    dragShift_ = shiftHeld;
+    if (IsPointInSelection(pt)) {
+        selectionDrag_ = altHeld ? SelectionDrag::Clone : SelectionDrag::Move;
+    } else {
+        selectionDrag_ = SelectionDrag::Lasso;
+        lassoAdditive_ = shiftHeld;
+        lassoPoints_.assign(1, pt);
+        lassoBounds_ = D2D1::RectF(pt.x, pt.y, pt.x, pt.y);
+    }
+    RefreshSelectionOverlay();
+}
+
+void StrokeEngine::UpdateSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
+{
+    dragCurrent_ = pt;
+    dragShift_ = shiftHeld;
+    dragTravel_ = std::max(dragTravel_, Distance(dragStart_, pt));
+    if (selectionDrag_ == SelectionDrag::Lasso) {
+        if (Distance(lassoPoints_.back(), pt) >= kLassoPointSpacingDip * dpiScale_) {
+            lassoPoints_.push_back(pt);
+            lassoBounds_ = UnionRect(lassoBounds_, D2D1::RectF(pt.x, pt.y, pt.x, pt.y));
+        }
+    } else if (selectionDrag_ == SelectionDrag::Move && DragEngaged()) {
+        SetSelectionHidden(true); // one region replay; every later frame is overlay-only
+    }
+    RefreshSelectionOverlay();
+}
+
+void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
+{
+    UpdateSelectionDrag(pt, shiftHeld);
+    if (selectionDrag_ == SelectionDrag::Lasso && (lassoPoints_.back().x != pt.x || lassoPoints_.back().y != pt.y)) {
+        lassoPoints_.push_back(pt); // the loop always closes at the release point
+        lassoBounds_ = UnionRect(lassoBounds_, D2D1::RectF(pt.x, pt.y, pt.x, pt.y));
+    }
+    const SelectionDrag drag = selectionDrag_;
+    const bool engaged = DragEngaged();
+    const D2D1_POINT_2F offset = DragOffset();
+    const bool moved = offset.x != 0.0f || offset.y != 0.0f;
+    selectionDrag_ = SelectionDrag::None;
+
+    switch (drag) {
+    case SelectionDrag::Lasso:
+        if (engaged) {
+            std::vector<size_t> next = lassoAdditive_ ? selectedIndices_ : std::vector<size_t>{};
+            std::vector<D2D1_POINT_2F> scratch;
+            for (size_t i = 0; i < completedStrokes_.size(); ++i) {
+                const bool already = lassoAdditive_ && IsSelected(i);
+                if (!already && StrokeTouchesPolygon(completedStrokes_[i], dpiScale_, lassoPoints_, lassoBounds_,
+                                                     scratch)) {
+                    next.push_back(i);
+                }
+            }
+            SetSelection(std::move(next));
+        } else {
+            FinishClickSelect(pt, shiftHeld, false);
+        }
+        break;
+    case SelectionDrag::Move:
+        if (!engaged) {
+            FinishClickSelect(pt, shiftHeld, true);
+        } else if (moved) {
+            // The old area was already rebuilt without the group when the drag
+            // engaged; only the drop area needs the moved strokes replayed.
+            selectionHidden_ = false;
+            TranslateStrokes(selectedIndices_, offset.x, offset.y, false);
+            HistoryAction action;
+            action.kind = HistoryAction::Kind::MoveStrokes;
+            action.indices = selectedIndices_;
+            action.dx = offset.x;
+            action.dy = offset.y;
+            PushHistory(std::move(action));
+            SetSelection(selectedIndices_);
+        } else {
+            SetSelectionHidden(false);
+        }
+        break;
+    case SelectionDrag::Clone:
+        if (!engaged) {
+            FinishClickSelect(pt, shiftHeld, true);
+        } else if (moved) {
+            AppendStrokes(CopySelectedStrokes(), offset.x, offset.y);
+        }
+        break;
+    case SelectionDrag::None:
+    default:
+        break;
+    }
+    lassoPoints_.clear();
+    RefreshSelectionOverlay();
+    SyncHistoryFlags();
+}
+
+void StrokeEngine::CancelSelectionDrag()
+{
+    if (selectionDrag_ == SelectionDrag::None) {
+        return;
+    }
+    selectionDrag_ = SelectionDrag::None;
+    lassoPoints_.clear();
+    SetSelectionHidden(false);
+    RefreshSelectionOverlay();
+}
+
+// A click (drag shorter than the travel threshold) picks the topmost stroke
+// under the cursor. Inside the current selection box a miss, or a click on a
+// stroke that is already selected, keeps the group intact.
+void StrokeEngine::FinishClickSelect(D2D1_POINT_2F pt, bool shiftHeld, bool insideSelection)
+{
+    const int hit = HitTopmostStroke(pt);
+    if (shiftHeld) {
+        if (hit < 0) {
+            return;
+        }
+        std::vector<size_t> next = selectedIndices_;
+        const auto it = std::lower_bound(next.begin(), next.end(), static_cast<size_t>(hit));
+        if (it != next.end() && *it == static_cast<size_t>(hit)) {
+            next.erase(it);
+        } else {
+            next.insert(it, static_cast<size_t>(hit));
+        }
+        SetSelection(std::move(next));
+        return;
+    }
+    if (hit < 0) {
+        if (!insideSelection) {
+            SetSelection({});
+        }
+        return;
+    }
+    if (!(insideSelection && IsSelected(static_cast<size_t>(hit)))) {
+        SetSelection({ static_cast<size_t>(hit) });
+    }
+}
+
+bool StrokeEngine::DragEngaged() const noexcept
+{
+    return selectionDrag_ != SelectionDrag::None && dragTravel_ >= kSelectClickTravelDip * dpiScale_;
+}
+
+// Translation of a move / clone drag. Whole physical pixels only: a moved
+// stroke then rasterizes with the exact anti-aliasing it had (no re-blurred
+// edges), and undo / redo add and subtract integers, which stays pixel-exact.
+D2D1_POINT_2F StrokeEngine::DragOffset() const noexcept
+{
+    if (!IsDraggingSelection() || !DragEngaged()) {
+        return D2D1::Point2F(0.0f, 0.0f);
+    }
+    float dx = dragCurrent_.x - dragStart_.x;
+    float dy = dragCurrent_.y - dragStart_.y;
+    if (dragShift_) {
+        // Constrain to horizontal, vertical or 45 degrees (tan 67.5 = 2.414).
+        constexpr float kAxisRatio = 2.41421356f;
+        const float ax = std::fabs(dx);
+        const float ay = std::fabs(dy);
+        if (ax > ay * kAxisRatio) {
+            dy = 0.0f;
+        } else if (ay > ax * kAxisRatio) {
+            dx = 0.0f;
+        } else {
+            const float m = (ax + ay) * 0.5f;
+            dx = std::copysign(m, dx);
+            dy = std::copysign(m, dy);
+        }
+    }
+    return D2D1::Point2F(std::round(dx), std::round(dy));
+}
+
+int StrokeEngine::HitTopmostStroke(D2D1_POINT_2F pt) const
+{
+    const float radius = kSelectPickRadiusDip * dpiScale_;
+    for (size_t i = completedStrokes_.size(); i > 0; --i) {
+        if (HitTestStroke(completedStrokes_[i - 1], pt, pt, radius, dpiScale_)) { // never matches Eraser strokes
+            return static_cast<int>(i - 1);
+        }
+    }
+    return -1;
+}
+
+bool StrokeEngine::IsSelected(size_t index) const noexcept
+{
+    return std::binary_search(selectedIndices_.begin(), selectedIndices_.end(), index);
+}
+
+void StrokeEngine::SetSelection(std::vector<size_t> indices)
+{
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    std::erase_if(indices, [this](size_t i) {
+        return i >= completedStrokes_.size() || completedStrokes_[i].tool == ToolType::Eraser;
+    });
+    selectedIndices_ = std::move(indices);
+    selectionBounds_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    for (size_t k = 0; k < selectedIndices_.size(); ++k) {
+        const D2D1_RECT_F b = CachedBounds(completedStrokes_[selectedIndices_[k]], dpiScale_);
+        selectionBounds_ = (k == 0) ? b : UnionRect(selectionBounds_, b);
+    }
+    RefreshSelectionOverlay();
+    SyncHistoryFlags();
+}
+
+void StrokeEngine::SetSelectionHidden(bool hidden)
+{
+    if (selectionHidden_ == hidden) {
+        return;
+    }
+    selectionHidden_ = hidden;
+    if (!selectedIndices_.empty()) {
+        RequestRegionReplay(selectionBounds_);
+    }
+}
+
+D2D1_RECT_F StrokeEngine::SelectionBox() const noexcept
+{
+    return Inflate(selectionBounds_, kSelectionBoxPadDip * dpiScale_);
+}
+
+// Full bounds of everything DrawSelectionOverlay() paints right now.
+bool StrokeEngine::ComputeSelectionOverlayBounds(D2D1_RECT_F& bounds) const
+{
+    bool any = false;
+    const auto add = [&](const D2D1_RECT_F& r) {
+        bounds = any ? UnionRect(bounds, r) : r;
+        any = true;
+    };
+    if (!selectedIndices_.empty()) {
+        const D2D1_POINT_2F offset = DragOffset();
+        const float reach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
+        add(Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), reach));
+    }
+    if (selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2) {
+        add(Inflate(lassoBounds_, (kLassoLineDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad));
+    }
+    return any;
+}
+
+void StrokeEngine::RefreshSelectionOverlay()
+{
+    D2D1_RECT_F next{};
+    const bool show = ComputeSelectionOverlayBounds(next);
+    if (show && selectionOverlayValid_ && RectEquals(next, selectionOverlayBounds_)) {
+        return;
+    }
+    if (selectionOverlayValid_) {
+        AddDirty(selectionOverlayBounds_);
+    }
+    if (show) {
+        AddDirty(next);
+    }
+    selectionOverlayBounds_ = next;
+    selectionOverlayValid_ = show;
+}
+
+void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context,
+                                        ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* roundStyle) const
+{
+    const float s = dpiScale_;
+    const D2D1_POINT_2F offset = DragOffset();
+
+    // The dragged group (move: hidden from the ink layer) or its clones.
+    const bool showGroup = (selectionDrag_ == SelectionDrag::Move && selectionHidden_) ||
+                           (selectionDrag_ == SelectionDrag::Clone && DragEngaged());
+    if (showGroup) {
+        const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                        [this](size_t i) { return completedStrokes_[i].dashed; });
+        DrawContext dc;
+        dc.factory = factory;
+        dc.target = context;
+        dc.brush = brush;
+        dc.style = roundStyle;
+        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+        dc.dpiScale = s;
+        D2D1_MATRIX_3X2_F previous{};
+        context->GetTransform(&previous);
+        context->SetTransform(D2D1::Matrix3x2F::Translation(offset.x, offset.y) * previous);
+        for (const size_t i : selectedIndices_) {
+            DrawStroke(dc, completedStrokes_[i]);
+        }
+        context->SetTransform(previous);
+    }
+
+    // Selection box: Liquid Glass tint, haloed accent border, corner accents.
+    if (!selectedIndices_.empty()) {
+        const D2D1_RECT_F box = OffsetRect(SelectionBox(), offset.x, offset.y);
+        const float halfMinSide = std::max(0.0f, std::min(box.right - box.left, box.bottom - box.top) * 0.5f);
+        const float radius = std::min(kSelectionBoxRadiusDip * s, halfMinSide);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(box, radius, radius);
+        brush->SetColor(WithAlpha(kSelectionAccent, kSelectionTintAlpha));
+        context->FillRoundedRectangle(rr, brush);
+        brush->SetColor(kSelectionHalo);
+        context->DrawRoundedRectangle(rr, brush, kSelectionHaloDip * s);
+        brush->SetColor(kSelectionAccent);
+        context->DrawRoundedRectangle(rr, brush, kSelectionBorderDip * s);
+
+        ComPtr<ID2D1PathGeometry> corners;
+        ComPtr<ID2D1GeometrySink> sink;
+        HRESULT hr = factory ? factory->CreatePathGeometry(&corners) : E_POINTER;
+        if (SUCCEEDED(hr)) {
+            hr = corners->Open(&sink);
+        }
+        if (SUCCEEDED(hr)) {
+            const float arm = std::max(radius, std::min(kSelectionCornerArmDip * s,
+                                                        std::min(box.right - box.left, box.bottom - box.top) * 0.5f));
+            // Each bracket follows the rounded border: edge -> corner arc -> edge.
+            const auto bracket = [&](D2D1_POINT_2F corner, float ux, float uy) {
+                sink->BeginFigure(D2D1::Point2F(corner.x + ux * arm, corner.y), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddLine(D2D1::Point2F(corner.x + ux * radius, corner.y));
+                sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(corner.x, corner.y + uy * radius),
+                                              D2D1::SizeF(radius, radius), 0.0f,
+                                              (ux * uy > 0.0f) ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                                                               : D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                              D2D1_ARC_SIZE_SMALL));
+                sink->AddLine(D2D1::Point2F(corner.x, corner.y + uy * arm));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            };
+            bracket(D2D1::Point2F(box.left, box.top), 1.0f, 1.0f);
+            bracket(D2D1::Point2F(box.right, box.top), -1.0f, 1.0f);
+            bracket(D2D1::Point2F(box.right, box.bottom), -1.0f, -1.0f);
+            bracket(D2D1::Point2F(box.left, box.bottom), 1.0f, -1.0f);
+            hr = sink->Close();
+        }
+        if (SUCCEEDED(hr)) {
+            brush->SetColor(kSelectionHalo);
+            context->DrawGeometry(corners.Get(), brush, (kSelectionCornerWidthDip + 2.0f) * s, roundStyle);
+            brush->SetColor(kSelectionGlow);
+            context->DrawGeometry(corners.Get(), brush, kSelectionCornerWidthDip * s, roundStyle);
+        }
+    }
+
+    // Lasso loop in progress: translucent fill, haloed white core, accent dashes.
+    if (selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2 && factory) {
+        ComPtr<ID2D1PathGeometry> loop;
+        ComPtr<ID2D1GeometrySink> sink;
+        HRESULT hr = factory->CreatePathGeometry(&loop);
+        if (SUCCEEDED(hr)) {
+            hr = loop->Open(&sink);
+        }
+        if (SUCCEEDED(hr)) {
+            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); // matches PointInPolygon()
+            sink->BeginFigure(lassoPoints_.front(), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(lassoPoints_.data() + 1, static_cast<UINT32>(lassoPoints_.size() - 1));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            hr = sink->Close();
+        }
+        if (FAILED(hr)) {
+            DebugLogHr(L"StrokeEngine: lasso geometry", hr);
+            return;
+        }
+        const float line = kLassoLineDip * s;
+        brush->SetColor(WithAlpha(kSelectionGlow, kLassoFillAlpha));
+        context->FillGeometry(loop.Get(), brush);
+        brush->SetColor(kSelectionHalo);
+        context->DrawGeometry(loop.Get(), brush, line + 2.0f * s, roundStyle);
+        brush->SetColor(kLassoCore);
+        context->DrawGeometry(loop.Get(), brush, line, roundStyle);
+        brush->SetColor(kSelectionAccent);
+        context->DrawGeometry(loop.Get(), brush, line, EnsureSelectionDashStyle(factory));
+    }
+}
+
+std::vector<Stroke> StrokeEngine::CopySelectedStrokes() const
+{
+    std::vector<Stroke> copies;
+    copies.reserve(selectedIndices_.size());
+    for (const size_t i : selectedIndices_) { // ascending: keeps the group's Z-order
+        copies.push_back(completedStrokes_[i]);
+    }
+    return copies;
+}
+
+// Appends translated copies on top of the drawing as one undoable step and
+// selects them, so they can be dragged right away.
+void StrokeEngine::AppendStrokes(std::vector<Stroke> strokes, float dx, float dy)
+{
+    if (strokes.empty()) {
+        return;
+    }
+    const size_t first = completedStrokes_.size();
+    for (Stroke& stroke : strokes) {
+        TranslateStroke(stroke, dx, dy, dpiScale_);
+        RequestRegionReplay(stroke.bounds);
+        completedStrokes_.push_back(std::move(stroke));
+    }
+    HistoryAction action;
+    action.kind = HistoryAction::Kind::AddStrokes;
+    action.count = strokes.size();
+    PushHistory(std::move(action));
+
+    std::vector<size_t> added(strokes.size());
+    for (size_t k = 0; k < added.size(); ++k) {
+        added[k] = first + k;
+    }
+    SetSelection(std::move(added));
+}
+
+void StrokeEngine::TranslateStrokes(const std::vector<size_t>& indices, float dx, float dy, bool replayOldBounds)
+{
+    for (const size_t i : indices) {
+        if (i >= completedStrokes_.size()) {
+            continue;
+        }
+        Stroke& stroke = completedStrokes_[i];
+        if (replayOldBounds) {
+            RequestRegionReplay(CachedBounds(stroke, dpiScale_));
+        }
+        TranslateStroke(stroke, dx, dy, dpiScale_);
+        RequestRegionReplay(stroke.bounds);
+    }
+}
+
+void StrokeEngine::PushHistory(HistoryAction action)
+{
+    undoStack_.push_back(std::move(action));
+    redoStack_.clear(); // a new edit starts a fresh branch of history
+    SyncHistoryFlags();
 }
 
 // ============================================================================
@@ -1922,6 +2822,10 @@ void StrokeEngine::TrackCursorDuringStroke(D2D1_POINT_2F pt)
 
 void StrokeEngine::DiscardActiveStroke()
 {
+    if (selectionDrag_ != SelectionDrag::None) {
+        CancelSelectionDrag();
+        return;
+    }
     if (!drawing_) {
         return;
     }
@@ -1959,6 +2863,8 @@ void StrokeEngine::SyncHistoryFlags() noexcept
     state_.canUndo = !undoStack_.empty();
     state_.canRedo = !redoStack_.empty();
     state_.canClear = !completedStrokes_.empty();
+    state_.selectedCount = selectedIndices_.size();
+    state_.hasClipboard = !clipboardStrokes_.empty();
 }
 
 // Full bounds of what RenderLiveOverlay() draws for the active stroke.
@@ -2179,7 +3085,18 @@ bool StrokeEngine::ReplayStrokes(ID2D1Factory1* factory, ID2D1BitmapRenderTarget
         dc.dpiScale = dpiScale_;
 
         // Each stroke replays with its own stored style, never the current config.
-        for (const Stroke& s : completedStrokes_) {
+        // A selection being dragged is drawn by the live overlay instead.
+        size_t hidden = 0; // walks the ascending selectedIndices_
+        for (size_t i = 0; i < completedStrokes_.size(); ++i) {
+            if (selectionHidden_) {
+                while (hidden < selectedIndices_.size() && selectedIndices_[hidden] < i) {
+                    ++hidden;
+                }
+                if (hidden < selectedIndices_.size() && selectedIndices_[hidden] == i) {
+                    continue;
+                }
+            }
+            const Stroke& s = completedStrokes_[i];
             if (!fullReplay && !RectsIntersect(CachedBounds(s, dpiScale_), *region)) {
                 continue;
             }
@@ -2332,6 +3249,33 @@ ID2D1StrokeStyle* StrokeEngine::EnsureDashedStrokeStyle(ID2D1Factory* factory) c
     }
     dashFactory_ = factory;
     return dashedStrokeStyle_.Get();
+}
+
+// Flat-capped "marching ants" dashes for the lasso loop (in line widths).
+ID2D1StrokeStyle* StrokeEngine::EnsureSelectionDashStyle(ID2D1Factory* factory) const
+{
+    if (factory == nullptr) {
+        return nullptr;
+    }
+    if (selectionDashStyle_ && selectionDashFactory_.Get() == factory) {
+        return selectionDashStyle_.Get();
+    }
+    selectionDashStyle_.Reset();
+    selectionDashFactory_.Reset();
+
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 10.0f,
+        D2D1_DASH_STYLE_CUSTOM, 0.0f);
+    const HRESULT hr = factory->CreateStrokeStyle(props, kSelectionDashPattern.data(),
+                                                  static_cast<UINT32>(kSelectionDashPattern.size()),
+                                                  &selectionDashStyle_);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateStrokeStyle (selection)", hr);
+        selectionDashStyle_.Reset();
+        return nullptr; // the loop then shows only its solid core
+    }
+    selectionDashFactory_ = factory;
+    return selectionDashStyle_.Get();
 }
 
 } // namespace wind

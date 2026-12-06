@@ -55,8 +55,8 @@ constexpr float kRingHairlineDip = 64.0f;
 constexpr float kDividerInnerDip = 65.0f;
 constexpr float kDividerOuterDip = 111.0f;
 
-// Outer ring: 7 tool wedges, Pen centred at the top, clockwise.
-constexpr float kWedgeDeg = 360.0f / 7.0f;
+// Outer ring: 8 tool wedges, Pen centred at the top, clockwise.
+constexpr float kWedgeDeg = 360.0f / 8.0f;
 constexpr float kFirstWedgeDeg = -90.0f;
 constexpr float kIconRadiusDip = 88.0f;
 constexpr float kIconDip = 18.0f;
@@ -155,10 +155,11 @@ constexpr size_t kIconArrow = 3;
 constexpr size_t kIconRectangle = 4;
 constexpr size_t kIconEllipse = 5;
 constexpr size_t kIconEraser = 6;
-static_assert(kIconPen + static_cast<size_t>(ToolType::Eraser) == kIconEraser);
+constexpr size_t kIconLasso = 7;
+static_assert(kIconPen + static_cast<size_t>(ToolType::Lasso) == kIconLasso);
 
 constexpr const wchar_t* kToolNames[] = {
-    L"Pen", L"Highlighter", L"Line", L"Arrow", L"Rectangle", L"Ellipse", L"Eraser",
+    L"Pen", L"Highlighter", L"Line", L"Arrow", L"Rectangle", L"Ellipse", L"Eraser", L"Lasso",
 };
 constexpr const wchar_t* kSizeNames[] = { L"Small", L"Medium", L"Large" };
 // Names for the untouched default palette; edited swatches read as hex.
@@ -197,9 +198,10 @@ bool SameMonitor(const MonitorInfo& a, const MonitorInfo& b) {
            EqualRect(&a.bounds, &b.bounds) != FALSE;
 }
 
-// Only the ToolState fields the menu draws.
+// Only the ToolState fields the menu draws (the hub shows the Lasso selection count).
 bool SameVisualState(const ToolState& a, const ToolState& b) {
-    return a.tool == b.tool && a.colorIndex == b.colorIndex && a.size == b.size;
+    return a.tool == b.tool && a.colorIndex == b.colorIndex && a.size == b.size &&
+           a.selectedCount == b.selectedCount;
 }
 
 // Only the AppConfig fields the menu draws (palette + size presets).
@@ -254,6 +256,14 @@ float SizeGlyphDip(ToolType tool, float sizeDip) {
         break;
     }
     return std::min(d, kSizeGlyphMaxDip);
+}
+
+void FormatSelectionText(size_t selected, wchar_t* buffer, size_t count) {
+    if (selected == 0) {
+        swprintf_s(buffer, count, L"Select");
+    } else {
+        swprintf_s(buffer, count, selected == 1 ? L"%zu item" : L"%zu items", selected);
+    }
 }
 
 void FormatSizeText(float sizeDip, wchar_t* buffer, size_t count) {
@@ -545,7 +555,7 @@ bool RadialMenu::EnsureWindow() {
     return true;
 }
 
-// The seven tool icons, geometry-identical to FloatingToolbox's 24x24 grid
+// The eight tool icons, geometry-identical to FloatingToolbox's 24x24 grid
 // (SF Symbols-style 1.55-unit round-cap strokes, ink-tinted Pen nib and
 // Highlighter underline).
 bool RadialMenu::CreateIconGeometries() {
@@ -661,6 +671,30 @@ bool RadialMenu::CreateIconGeometries() {
             AddPolyline(sink, { q(-len, -w), q(-len, w), q(-1.6f, w), q(-1.6f, -w) }, true);
         });
         icons_[kIconEraser].fillAlpha = 0.38f;
+    }
+
+    // Lasso (lasso): an open freehand loop whose tail drops from a small knot.
+    {
+        const auto loop = [](ID2D1GeometrySink* sink, D2D1_FIGURE_BEGIN begin) {
+            sink->BeginFigure(Pt(8.6f, 15.0f), begin);
+            sink->AddBezier(D2D1::BezierSegment(Pt(4.6f, 13.6f), Pt(3.0f, 10.4f), Pt(4.8f, 7.6f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(7.0f, 4.2f), Pt(14.2f, 3.0f), Pt(18.4f, 5.4f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(21.8f, 7.4f), Pt(21.2f, 11.8f), Pt(17.2f, 13.8f)));
+            sink->AddBezier(D2D1::BezierSegment(Pt(14.6f, 15.1f), Pt(11.4f, 15.5f), Pt(8.6f, 15.0f)));
+        };
+        icons_[kIconLasso].stroke = BuildPath(factory, [&](ID2D1GeometrySink* sink) {
+            loop(sink, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->BeginFigure(Pt(8.6f, 15.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddBezier(D2D1::BezierSegment(Pt(7.6f, 16.8f), Pt(8.8f, 18.6f), Pt(7.2f, 20.8f)));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            AddCircle(sink, Pt(9.2f, 15.4f), 1.3f);
+        });
+        icons_[kIconLasso].fill = BuildPath(factory, [&](ID2D1GeometrySink* sink) {
+            loop(sink, D2D1_FIGURE_BEGIN_FILLED);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        icons_[kIconLasso].fillAlpha = 0.16f;
     }
 
     for (const auto& icon : icons_) {
@@ -1183,7 +1217,7 @@ bool RadialMenu::AllocateResources() {
     return true;
 }
 
-// Rounded selection plates for the seven tool wedges plus their 0.5 px inset
+// Rounded selection plates for the eight tool wedges plus their 0.5 px inset
 // rims, built once per Show() in swap-chain pixels.
 bool RadialMenu::BuildWedgeGeometries() {
     const float s = scale_;
@@ -1733,8 +1767,16 @@ void RadialMenu::DrawHubText(ID2D1DeviceContext* context) {
         wcscpy_s(primary, kToolNames[activeTool]);
         break;
     }
+    // The Lasso has no brush: its readout is the live selection instead.
+    const bool lassoReadout = hovered_.kind == HitKind::Tool
+                                  ? hovered_.id == static_cast<size_t>(ToolType::Lasso)
+                                  : state_.tool == ToolType::Lasso;
     wchar_t secondary[16]{};
-    FormatSizeText(ActiveSizeDip(), secondary, std::size(secondary));
+    if (lassoReadout) {
+        FormatSelectionText(state_.selectedCount, secondary, std::size(secondary));
+    } else {
+        FormatSizeText(ActiveSizeDip(), secondary, std::size(secondary));
+    }
 
     const float s = scale_;
     const float boxW = 2.0f * kHubRadiusDip * s;
@@ -2175,8 +2217,8 @@ void RadialMenu::CommitConfig(const AppConfig& next) {
 // Tunes the active tool's active preset; steps and limits mirror the
 // FloatingToolbox (and AppConfig::Sanitize()).
 bool RadialMenu::ApplyWheelSteps(int steps, bool fast) {
-    if (steps == 0) {
-        return false;
+    if (steps == 0 || state_.tool == ToolType::Lasso) {
+        return false; // the Lasso has no brush size to tune
     }
     float step = kPenWheelStepDip;
     float lo = 1.5f;

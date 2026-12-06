@@ -92,6 +92,21 @@ unsigned long long ToULL(uint64_t value)
     return static_cast<unsigned long long>(value);
 }
 
+// Simulates a mouse drag on the canvas window: down, moves along the path, up.
+void MouseDrag(HWND hwnd, const std::vector<POINT>& path, WPARAM keys = 0)
+{
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | keys, MAKELPARAM(path.front().x, path.front().y));
+    for (size_t i = 1; i < path.size(); ++i) {
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON | keys, MAKELPARAM(path[i].x, path[i].y));
+    }
+    SendMessageW(hwnd, WM_LBUTTONUP, keys, MAKELPARAM(path.back().x, path.back().y));
+}
+
+void MouseClick(HWND hwnd, int x, int y, WPARAM keys = 0)
+{
+    MouseDrag(hwnd, { POINT{ x, y } }, keys);
+}
+
 void PrintRect(const char* label, const RECT& rect)
 {
     std::fprintf(stderr, "  %s = {%ld, %ld, %ld, %ld}\n", label, rect.left, rect.top, rect.right,
@@ -511,6 +526,158 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
     CHECK(canvas.ClearAll());
     CHECK(canvas.GetStrokeCount() == 0);
 
+    Section("FreezeCanvas Lasso: loop, click, Shift-toggle, Select All, Esc");
+    {
+        // Two strokes close together (A, B) and one far away (C).
+        canvas.SetTool(wind::ToolType::Pen);
+        MouseDrag(hwnd, { { 100, 100 }, { 150, 100 }, { 200, 100 } });
+        MouseDrag(hwnd, { { 100, 160 }, { 150, 160 }, { 200, 160 } });
+        MouseDrag(hwnd, { { 600, 500 }, { 650, 500 }, { 700, 500 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        canvas.SetTool(wind::ToolType::Lasso);
+        CHECK(canvas.GetToolState().tool == wind::ToolType::Lasso);
+        CHECK(canvas.GetToolState().selectedCount == 0);
+        MouseDrag(hwnd, { { 80, 80 }, { 220, 80 }, { 220, 180 }, { 80, 180 }, { 80, 82 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.HasSelection());
+        CHECK(canvas.GetToolState().selectedCount == 2);
+
+        // A plain click replaces the selection; Shift+click toggles membership.
+        MouseClick(hwnd, 650, 500);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseClick(hwnd, 150, 100, MK_SHIFT);
+        CHECK(canvas.GetToolState().selectedCount == 2);
+        MouseClick(hwnd, 150, 100, MK_SHIFT);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseClick(hwnd, 400, 330); // empty canvas
+        CHECK(!canvas.HasSelection());
+
+        CHECK(canvas.SelectAllStrokes());
+        CHECK(canvas.GetToolState().selectedCount == 3);
+
+        // Esc clears the selection first; only a second Esc dismisses.
+        const int dismissalsBeforeEsc = g_dismissCount;
+        SendMessageW(keyboardHwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK(!canvas.HasSelection());
+        CHECK(g_dismissCount == dismissalsBeforeEsc);
+
+        // Switching away from the Lasso drops the selection.
+        CHECK(canvas.SelectAllStrokes());
+        canvas.SetTool(wind::ToolType::Pen);
+        CHECK(!canvas.HasSelection());
+        canvas.SetTool(wind::ToolType::Lasso);
+        canvas.FlushPendingRender(false);
+        CHECK(!canvas.HasPendingRender());
+    }
+
+    Section("FreezeCanvas Lasso: move drag + Undo/Redo");
+    {
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        MouseDrag(hwnd, { { 150, 100 }, { 160, 110 }, { 175, 125 }, { 190, 130 } });
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.GetToolState().selectedCount == 1); // moved group stays selected
+        CHECK(canvas.GetToolState().canUndo);
+        MouseClick(hwnd, 400, 330);
+        MouseClick(hwnd, 150, 100); // A no longer lives there
+        CHECK(!canvas.HasSelection());
+        MouseClick(hwnd, 190, 130);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+
+        CHECK(canvas.Undo());
+        CHECK(!canvas.HasSelection()); // history steps drop the selection
+        MouseClick(hwnd, 190, 130);
+        CHECK(!canvas.HasSelection());
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.Redo());
+        MouseClick(hwnd, 190, 130);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetToolState().canRedo);
+    }
+
+    Section("FreezeCanvas Lasso: Duplicate + Undo/Redo");
+    {
+        MouseClick(hwnd, 150, 100);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.DuplicateSelection());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.GetToolState().selectedCount == 1); // the copy is selected
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: Copy / Cut / Paste + Undo/Redo");
+    {
+        CHECK(!canvas.CopySelection()); // nothing selected
+        MouseClick(hwnd, 650, 500);
+        CHECK(canvas.CopySelection());
+        CHECK(canvas.GetToolState().hasClipboard);
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.CutSelection());
+        CHECK(canvas.GetStrokeCount() == 2);
+        CHECK(!canvas.HasSelection());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        canvas.SetTool(wind::ToolType::Pen);
+        CHECK(canvas.PasteSelection(false));
+        CHECK(canvas.GetToolState().tool == wind::ToolType::Lasso); // paste switches tools
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.GetToolState().selectedCount == 1);
+        CHECK(canvas.PasteSelection(false));
+        CHECK(canvas.GetStrokeCount() == 5);
+        CHECK(canvas.Undo());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 4);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: Delete (button + Del key) + Undo/Redo");
+    {
+        CHECK(canvas.SelectAllStrokes());
+        CHECK(canvas.DeleteSelection());
+        CHECK(canvas.GetStrokeCount() == 0);
+        CHECK(!canvas.HasSelection());
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+        CHECK(canvas.Redo());
+        CHECK(canvas.GetStrokeCount() == 0);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+
+        MouseClick(hwnd, 650, 500);
+        SendMessageW(keyboardHwnd, WM_KEYDOWN, VK_DELETE, 0);
+        CHECK(canvas.GetStrokeCount() == 2);
+        CHECK(canvas.Undo());
+        CHECK(canvas.GetStrokeCount() == 3);
+    }
+
+    Section("FreezeCanvas Lasso: idle after edits (zero continuous redraws)");
+    {
+        CHECK(canvas.SelectAllStrokes());
+        canvas.FlushPendingRender(false);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(150);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+        CHECK(canvas.ClearSelection());
+        CHECK(!canvas.ClearSelection()); // second clear is a no-op
+        CHECK(canvas.ClearAll());
+        CHECK(canvas.GetStrokeCount() == 0);
+        canvas.SetTool(wind::ToolType::Pen);
+    }
+
     // Direct StrokeEngine Windows Ink variable-width pressure test (Pen +
     // Highlighter + Replay + Undo/Redo + Whole-Stroke Erase).
     Section("StrokeEngine Windows Ink pressure rendering");
@@ -562,6 +729,86 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.AddStrokePoint(D2D1::Point2F(180.0f, 235.0f), false);
         engine.EndStroke(D2D1::Point2F(180.0f, 235.0f), false);
         CHECK(engine.GetStrokeCount() == 1);
+        engine.ClearDeviceResources();
+    }
+
+
+    // Alt cannot be injected through SendMessage (the canvas reads it with
+    // GetKeyState), so Alt+drag cloning is exercised on the engine directly.
+    Section("StrokeEngine Lasso: Alt+drag clone, Shift-constrained move, cancel");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(monitor.Width(), monitor.Height(), monitor.ScaleX());
+        engine.SetConfig(wind::AppConfig::Default());
+        const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT>(monitor.Width()), static_cast<UINT>(monitor.Height()));
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+        engine.SetTool(wind::ToolType::Rectangle);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(200.0f, 160.0f), false);
+        engine.EndStroke(D2D1::Point2F(200.0f, 160.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(engine.GetStrokeCount() == 1);
+
+        engine.SetTool(wind::ToolType::Lasso);
+        CHECK(engine.SelectAll());
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), false, -1.0f, /*altHeld=*/true);
+        engine.AddStrokePoint(D2D1::Point2F(250.0f, 200.0f), false);
+        CHECK(engine.IsDraggingSelection());
+        CHECK(engine.FlushToInkTarget(factory, inkRt.Get()).needsRender);
+        engine.AddStrokePoint(D2D1::Point2F(450.0f, 330.0f), false);
+        engine.EndStroke(D2D1::Point2F(450.0f, 330.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.GetSelectedCount() == 1); // the clone
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(450.0f, 330.0f)));
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 1);
+        CHECK(!engine.HasSelection());
+        CHECK(engine.Redo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 2);
+
+        // Shift locks a mostly-horizontal move to the horizontal axis.
+        CHECK(!engine.HasSelection());
+        engine.BeginStroke(D2D1::Point2F(150.0f, 100.0f), false);
+        engine.EndStroke(D2D1::Point2F(150.0f, 100.0f), false);
+        CHECK(engine.GetSelectedCount() == 1);
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), true);
+        engine.AddStrokePoint(D2D1::Point2F(260.0f, 150.0f), true);
+        engine.EndStroke(D2D1::Point2F(300.0f, 150.0f), true);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(300.0f, 130.0f)));
+        CHECK(!engine.IsPointInSelection(D2D1::Point2F(300.0f, 190.0f))); // no vertical drift
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetState().canRedo);
+
+        // A cancelled drag restores the group in place and pushes no history.
+        CHECK(engine.SelectAll());
+        const bool canRedoBefore = engine.GetState().canRedo;
+        engine.BeginStroke(D2D1::Point2F(150.0f, 130.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(600.0f, 600.0f), false);
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        engine.CancelActiveStroke();
+        engine.FlushToInkTarget(factory, inkRt.Get());
+        CHECK(!engine.IsSelecting());
+        CHECK(engine.GetStrokeCount() == 2);
+        CHECK(engine.GetState().canRedo == canRedoBefore);
+        CHECK(engine.IsPointInSelection(D2D1::Point2F(150.0f, 130.0f)));
+
+        // Arrow keys nudge in pixels; one MoveStrokes action each.
+        CHECK(engine.NudgeSelection(10.0f, 0.0f));
+        CHECK(engine.Undo(factory, inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 2);
         engine.ClearDeviceResources();
     }
 
@@ -622,6 +869,28 @@ bool TestFloatingToolbox(wind::GraphicsDevice& graphics, wind::FloatingToolbox& 
     state.canClear = true;
     toolbox.UpdateState(state);
     CHECK(toolbox.GetPresentCount() == 2);
+
+    Section("FloatingToolbox Lasso row: presents only on selection/clipboard change");
+    state.tool = wind::ToolType::Lasso;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 3);
+    state.selectedCount = 2;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 4);
+    state.hasClipboard = true;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 5);
+    toolbox.UpdateState(state);
+    PumpMessagesFor(150);
+    CHECK(toolbox.GetPresentCount() == 5);
+    state.selectedCount = 12; // "12 items" readout widens the pill
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 6);
+    state.selectedCount = 0;
+    state.hasClipboard = false;
+    state.tool = wind::ToolType::Highlighter;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 7);
 
     Section("FloatingToolbox::Dismiss animation & re-Show");
     toolbox.Dismiss();
@@ -840,6 +1109,21 @@ bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
     state.tool = wind::ToolType::Arrow;
     menu.UpdateState(state);
     CHECK(menu.GetPresentCount() == 2);
+
+    Section("RadialMenu Lasso wedge: hub selection count, zero idle redraws");
+    state.tool = wind::ToolType::Lasso;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 3);
+    state.selectedCount = 3;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 4);
+    menu.UpdateState(state);
+    PumpMessagesFor(150);
+    CHECK(menu.GetPresentCount() == 4);
+    state.selectedCount = 0;
+    state.tool = wind::ToolType::Arrow;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 5);
 
     Section("RadialMenu::Dismiss & RecoverFromDeviceLost");
     menu.Dismiss();

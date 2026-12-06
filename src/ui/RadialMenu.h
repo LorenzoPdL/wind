@@ -37,7 +37,7 @@ struct RadialMenuCallbacks {
 // * Excluded from every capture path (WDA_EXCLUDEFROMCAPTURE) and never
 //   activates (WS_EX_NOACTIVATE + MA_NOACTIVATE).
 // * One 224 DIP glass disc with three concentric zones:
-//     outer ring (64..112 DIP)  7 tool wedges, Pen at the top, clockwise;
+//     outer ring (64..112 DIP)  8 tool wedges (45 deg), Pen at the top, clockwise;
 //     inner ring (31..63 DIP)   6 colour swatches over the top, S / M / L
 //                               size chips across the bottom;
 //     hub (0..30 DIP)           hovered item name + live brush width.
@@ -98,7 +98,7 @@ public:
     bool ContainsScreenPoint(POINT screenPt) const;
 
 private:
-    static constexpr size_t kToolCount = 7;
+    static constexpr size_t kToolCount = 8;
     static constexpr size_t kSizeCount = 3;
     static_assert(kToolCount == kToolTypeCount, "one wedge per ToolType");
 

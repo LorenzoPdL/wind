@@ -5,7 +5,8 @@
 //      crashing, always sanitize into range, and survive a save/load
 //      round trip unchanged.
 //   2. StrokeEngine: random tool / config / pointer / undo / redo / erase /
-//      clear sequences (including NaN, off-canvas and duplicate samples)
+//      clear / Lasso select / move / clone / duplicate / copy / cut / paste /
+//      delete / nudge sequences (including NaN, off-canvas and duplicate samples)
 //      must never crash, and the incrementally maintained ink layer must
 //      match an independent full replay of the vector history pixel for
 //      pixel (strictly after history edits, loosely while drawing because
@@ -340,6 +341,8 @@ public:
     size_t looseChecks = 0;
     int worstLooseDelta = 0;
     size_t worstLooseBig = 0;
+    size_t lassoEdits = 0;     // Lasso operations that changed the drawing or the selection
+    size_t lassoSelected = 0;  // strokes selected by those operations, summed
 
 private:
     static constexpr UINT kW = 480;
@@ -427,25 +430,28 @@ private:
             engine_.SetBrushSize(static_cast<wind::BrushSize>(rng_.Int(0, 2)));
             engine_.SetColorIndex(rng_.Int(-2, 8));
             cursor_ = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
-            Log("begin"); engine_.BeginStroke(Point(), rng_.Chance(0.1), Pressure());
+            Log("begin"); engine_.BeginStroke(Point(), rng_.Chance(0.1), Pressure(), rng_.Chance(0.25));
             return true;
         }
-        if (r < 70) {
+        if (r < 64) {
             Log("undo"); return HistoryOp([this] { engine_.Undo(Factory(), live_.target.Get()); }, "undo");
         }
-        if (r < 80) {
+        if (r < 72) {
             Log("redo"); return HistoryOp([this] { engine_.Redo(Factory(), live_.target.Get()); }, "redo");
         }
-        if (r < 82) {
+        if (r < 74) {
             Log("clear"); engine_.ClearAll(live_.target.Get());
             Flush();
             return true;
         }
-        if (r < 88) {
+        if (r < 78) {
             RandomizeConfig();
             return true;
         }
-        if (r < 94) {
+        if (r < 90) {
+            return HistoryOp([this] { SelectionOp(); }, "lasso edit");
+        }
+        if (r < 95) {
             // A whole-stroke eraser swipe with the region replay path under test.
             wind::AppConfig cfg = engine_.GetConfig();
             cfg.eraserWholeStroke = true;
@@ -476,7 +482,136 @@ private:
         return true;
     }
 
-    wind::ToolType RandomTool() { return static_cast<wind::ToolType>(rng_.Int(0, 6)); }
+    wind::ToolType RandomTool()
+    {
+        return static_cast<wind::ToolType>(rng_.Int(0, static_cast<int>(wind::kToolTypeCount) - 1));
+    }
+
+    // A point inside the current selection box, if random probing finds one.
+    bool PointInSelection(D2D1_POINT_2F& out)
+    {
+        for (int i = 0; i < 200 && engine_.HasSelection(); ++i) {
+            out = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
+            if (engine_.IsPointInSelection(out)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Drags from `from` through random samples, with frame boundaries in
+    // between so the hidden-selection region replay runs mid-drag.
+    void Drag(D2D1_POINT_2F from, bool shift, bool alt, int samples)
+    {
+        cursor_ = from;
+        engine_.BeginStroke(from, shift, -1.0f, alt);
+        for (int i = 0; i < samples; ++i) {
+            engine_.AddStrokePoint(Point(), rng_.Chance(0.2) ? !shift : shift);
+            if (rng_.Chance(0.3)) {
+                Flush();
+            }
+        }
+        if (rng_.Chance(0.08)) {
+            Log("  drag cancel"); engine_.CancelActiveStroke();
+        } else {
+            engine_.EndStroke(Point(), shift);
+        }
+    }
+
+    // A rough random ellipse loop (Shift: add to the selection).
+    void LassoLoop(bool shift)
+    {
+        const D2D1_POINT_2F c = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
+        const float rx = rng_.Float(4.0f, 240.0f);
+        const float ry = rng_.Float(4.0f, 160.0f);
+        engine_.BeginStroke(D2D1::Point2F(c.x + rx, c.y), shift);
+        const int n = rng_.Int(3, 40);
+        for (int i = 1; i <= n; ++i) {
+            const float a = 6.2832f * static_cast<float>(i) / static_cast<float>(n);
+            engine_.AddStrokePoint(D2D1::Point2F(c.x + rx * std::cos(a) + rng_.Float(-6.0f, 6.0f),
+                                                 c.y + ry * std::sin(a) + rng_.Float(-6.0f, 6.0f)),
+                                   shift);
+            if (rng_.Chance(0.1)) {
+                Flush();
+            }
+        }
+        engine_.EndStroke(D2D1::Point2F(c.x + rx, c.y), shift);
+    }
+
+    // One random Lasso operation. Every edit must leave the incrementally
+    // maintained ink layer equal to a full replay (checked by HistoryOp).
+    void SelectionOp()
+    {
+        const int op = rng_.Int(0, 11);
+        engine_.SetTool(wind::ToolType::Lasso);
+        const size_t strokesBefore = engine_.GetStrokeCount();
+        const size_t selectedBefore = engine_.GetSelectedCount();
+        bool applied = false;
+        D2D1_POINT_2F inside{};
+        const bool needsSelection = op >= 3 && op <= 10 && op != 8;
+        if (needsSelection && !engine_.HasSelection()) {
+            if (rng_.Chance(0.5)) {
+                Log("  pre-select all"); engine_.SelectAll();
+            } else {
+                Log("  pre-select lasso"); LassoLoop(false);
+            }
+        }
+        switch (op) {
+        case 0:
+            Log("select all"); applied = engine_.SelectAll();
+            break;
+        case 1:
+            Log("lasso loop");
+            LassoLoop(rng_.Chance(0.3));
+            break;
+        case 2: {
+            Log("click select");
+            const D2D1_POINT_2F p = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
+            const bool shift = rng_.Chance(0.3);
+            engine_.BeginStroke(p, shift);
+            engine_.EndStroke(p, shift);
+            break;
+        }
+        case 3:
+        case 4:
+            if (PointInSelection(inside)) {
+                Log(op == 3 ? "move drag" : "clone drag");
+                Drag(inside, rng_.Chance(0.3), op == 4, rng_.Int(1, 20));
+                applied = true;
+            }
+            break;
+        case 5:
+            Log("duplicate"); applied = engine_.DuplicateSelection();
+            break;
+        case 6:
+            Log("copy"); applied = engine_.CopySelection();
+            break;
+        case 7:
+            Log("cut"); applied = engine_.CutSelection();
+            break;
+        case 8: {
+            Log("paste");
+            const D2D1_POINT_2F target = Point();
+            applied = engine_.PasteClipboard(rng_.Chance(0.5) ? &target : nullptr);
+            break;
+        }
+        case 9:
+            Log("delete"); applied = engine_.DeleteSelection();
+            break;
+        case 10:
+            Log("nudge"); applied = engine_.NudgeSelection(rng_.Float(-12.0f, 12.0f), rng_.Float(-12.0f, 12.0f));
+            break;
+        default:
+            Log("clear selection"); applied = engine_.ClearSelection();
+            break;
+        }
+        if (applied || engine_.GetStrokeCount() != strokesBefore || engine_.GetSelectedCount() != selectedBefore) {
+            ++lassoEdits;
+            lassoSelected += engine_.GetSelectedCount();
+        }
+        CHECK(engine_.GetSelectedCount() == engine_.GetState().selectedCount);
+        CHECK(engine_.GetSelectedCount() <= engine_.GetStrokeCount());
+    }
     ID2D1Factory1* Factory() const { return graphics_.GetD2DFactory(); }
 
     // Runs a history-editing operation starting from a replay-exact live
@@ -1112,6 +1247,8 @@ int main(int argc, char** argv)
                     "max delta %d)\n",
                     fuzzer.strictChecks, fuzzer.worstStrictPixels, fuzzer.worstStrictDelta, fuzzer.looseChecks,
                     fuzzer.worstLooseBig, fuzzer.worstLooseDelta);
+        std::printf("         %zu Lasso edits applied (%zu strokes selected afterwards, summed)\n", fuzzer.lassoEdits,
+                    fuzzer.lassoSelected);
     }
     if (ok) {
         std::printf("[ RUN  ] Replay cost per stroke kind\n");

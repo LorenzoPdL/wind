@@ -34,10 +34,16 @@ struct DirtyUpdate {
 //   Line/Arrow/Rect/
 //   Ellipse,
 //   Shift straight line live overlay preview, committed once on EndStroke.
+//   Lasso               never inks: the lasso loop, selection box and any
+//                       dragged / cloned group are drawn in the live overlay.
 //
 // Every per-stroke style (color, width, smoothing, fill, dash, corner radius,
 // double arrowheads) is captured on the Stroke at BeginStroke(), so undo /
 // replay always reproduces each stroke exactly, even after AppConfig changes.
+//
+// Lasso selection is a set of completedStrokes_ indices. Every edit that can
+// shift indices (undo / redo / clear / delete) rebuilds or clears it, so it
+// never goes stale. A selection only exists while the Lasso tool is active.
 class StrokeEngine {
 public:
     StrokeEngine() = default;
@@ -71,7 +77,11 @@ public:
     // High-polling-rate batched pointer ingestion (NEVER renders directly).
     // Coordinates are in physical canvas pixels (0..width, 0..height).
     // `pressure` is normalized Windows Ink pen pressure in [0, 1], or < 0 for mouse / uniform width.
-    void BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f);
+    // With the Lasso tool these drive selection drags instead: a drag from
+    // inside the selection moves it (Alt: clones it), anywhere else draws a
+    // lasso loop; a short click picks the topmost stroke. Shift adds to /
+    // toggles the selection, or constrains a move to 45-degree steps.
+    void BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f, bool altHeld = false);
     void AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f);
     void EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure = -1.0f);
     void CancelActiveStroke();
@@ -106,8 +116,31 @@ public:
     void RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext) const;
 
     bool HasPendingUpdate() const noexcept;
+    // True while any pointer drag is in progress (ink stroke or Lasso drag).
     bool IsDrawing() const noexcept;
     size_t GetStrokeCount() const noexcept;
+
+    // Lasso selection & stroke clipboard. Offsets are physical pixels; every
+    // edit is one undoable history step and is presented through dirty rects
+    // on the next FlushToInkTarget().
+    bool HasSelection() const noexcept;
+    size_t GetSelectedCount() const noexcept;
+    bool HasClipboard() const noexcept;
+    bool IsPointInSelection(D2D1_POINT_2F pt) const noexcept;
+    bool IsSelecting() const noexcept;        // lasso loop, move or clone drag in progress
+    bool IsDraggingSelection() const noexcept; // move or clone drag in progress
+    bool SelectAll();
+    // Cancels any selection drag and drops the selection; true if anything changed.
+    bool ClearSelection();
+    bool NudgeSelection(float dx, float dy);
+    bool DuplicateSelection();
+    bool CopySelection();
+    bool CutSelection();
+    // Pastes centred on *targetCenter when it lies on the canvas, else offset
+    // from the copied position by one step per consecutive paste. Switches to
+    // the Lasso tool and selects the pasted strokes.
+    bool PasteClipboard(const D2D1_POINT_2F* targetCenter = nullptr);
+    bool DeleteSelection();
 
 private:
     // A completed stroke that still has to be drawn onto the ink layer.
@@ -125,14 +158,26 @@ private:
         Stroke stroke;
     };
 
-    // Reversible history entry (either a drawn stroke or a batch of traces
-    // removed by a single full-trace eraser drag).
+    // Reversible history entry. Removals record each stroke's index in
+    // descending order, so undo re-inserts them in reverse to restore Z-order.
     struct HistoryAction {
-        enum class Kind { AddStroke, EraseStrokes };
+        enum class Kind {
+            AddStroke,    // one drawn stroke, appended
+            AddStrokes,   // `count` strokes appended at once (clone / duplicate / paste)
+            EraseStrokes, // whole-stroke eraser swipe, Lasso delete or cut
+            MoveStrokes,  // `indices` translated by (dx, dy)
+        };
         Kind kind = Kind::AddStroke;
         Stroke stroke;                      // populated while in redoStack_ for AddStroke
-        std::vector<RemovedStroke> removed; // populated for EraseStrokes
+        std::vector<Stroke> strokes;        // populated while in redoStack_ for AddStrokes
+        size_t count = 0;                   // AddStrokes
+        std::vector<RemovedStroke> removed; // EraseStrokes
+        std::vector<size_t> indices;        // MoveStrokes
+        float dx = 0.0f;                    // MoveStrokes
+        float dy = 0.0f;
     };
+
+    enum class SelectionDrag { None, Lasso, Move, Clone };
 
     bool IsStraightLineMode() const noexcept;
     bool IsIncrementalInkStroke() const noexcept;
@@ -145,6 +190,27 @@ private:
     void TrackCursorDuringStroke(D2D1_POINT_2F pt);
     void DiscardActiveStroke();
     void SyncHistoryFlags() noexcept;
+
+    void BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool altHeld);
+    void UpdateSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld);
+    void EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld);
+    void CancelSelectionDrag();
+    void FinishClickSelect(D2D1_POINT_2F pt, bool shiftHeld, bool insideSelection);
+    bool DragEngaged() const noexcept;
+    D2D1_POINT_2F DragOffset() const noexcept;
+    int HitTopmostStroke(D2D1_POINT_2F pt) const;
+    bool IsSelected(size_t index) const noexcept;
+    void SetSelection(std::vector<size_t> indices);
+    void SetSelectionHidden(bool hidden);
+    D2D1_RECT_F SelectionBox() const noexcept;
+    bool ComputeSelectionOverlayBounds(D2D1_RECT_F& bounds) const;
+    void RefreshSelectionOverlay();
+    void DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush,
+                              ID2D1StrokeStyle* roundStyle) const;
+    std::vector<Stroke> CopySelectedStrokes() const;
+    void AppendStrokes(std::vector<Stroke> strokes, float dx, float dy);
+    void TranslateStrokes(const std::vector<size_t>& indices, float dx, float dy, bool replayOldBounds);
+    void PushHistory(HistoryAction action);
 
     bool ComputePreviewBounds(D2D1_RECT_F& bounds) const;
     void RefreshPreview(bool incrementalHighlighter);
@@ -165,6 +231,7 @@ private:
     bool DrawPendingInk(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget);
     ID2D1StrokeStyle* EnsureStrokeStyle(ID2D1Factory* factory) const;
     ID2D1StrokeStyle* EnsureDashedStrokeStyle(ID2D1Factory* factory) const;
+    ID2D1StrokeStyle* EnsureSelectionDashStyle(ID2D1Factory* factory) const;
 
     ToolState state_{};
     AppConfig config_ = AppConfig::Default();
@@ -213,6 +280,25 @@ private:
     D2D1_RECT_F ringBounds_{};
     bool ringValid_ = false;
 
+    // Lasso selection (ascending completedStrokes_ indices) and its drags.
+    std::vector<size_t> selectedIndices_;
+    D2D1_RECT_F selectionBounds_{}; // union of the selected strokes' cached bounds
+    SelectionDrag selectionDrag_ = SelectionDrag::None;
+    std::vector<D2D1_POINT_2F> lassoPoints_;
+    D2D1_RECT_F lassoBounds_{};     // unpadded bounds of lassoPoints_
+    D2D1_POINT_2F dragStart_{};
+    D2D1_POINT_2F dragCurrent_{};
+    float dragTravel_ = 0.0f;       // farthest distance from dragStart_ so far
+    bool dragShift_ = false;        // Shift as of the latest drag sample
+    bool lassoAdditive_ = false;    // Shift was held when the lasso began
+    // During a move drag the selected strokes are left out of the ink layer
+    // and drawn translated in the live overlay, so dragging never replays ink.
+    bool selectionHidden_ = false;
+    D2D1_RECT_F selectionOverlayBounds_{}; // what the overlay currently shows for the selection
+    bool selectionOverlayValid_ = false;
+    std::vector<Stroke> clipboardStrokes_;
+    int pasteSerial_ = 0; // consecutive pastes without a target point
+
     // Software (virtual) cursor for scaled-sensitivity drags.
     D2D1_POINT_2F virtualCursorPos_{};
     bool virtualCursorVisible_ = false;
@@ -224,6 +310,8 @@ private:
     mutable ComPtr<ID2D1StrokeStyle> strokeStyle_;
     mutable ComPtr<ID2D1Factory> dashFactory_;
     mutable ComPtr<ID2D1StrokeStyle> dashedStrokeStyle_;
+    mutable ComPtr<ID2D1Factory> selectionDashFactory_;
+    mutable ComPtr<ID2D1StrokeStyle> selectionDashStyle_;
 };
 
 } // namespace wind
