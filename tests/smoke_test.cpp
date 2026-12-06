@@ -1850,6 +1850,8 @@ bool TestAppConfigPersistence()
     wind::AppConfig saved = wind::AppConfig::Default();
     saved.smoothingEnabled = false;
     saved.smoothingStrength = 0.82f;
+    saved.stylusSmoothingEnabled = true;
+    saved.stylusSmoothingStrength = 0.34f;
     saved.drawingSensitivity = 0.45f;
     saved.sensitivityAlwaysWhileFrozen = true;
     saved.eraserWholeStroke = true;
@@ -1895,6 +1897,8 @@ bool TestAppConfigPersistence()
 
     CHECK(loaded.smoothingEnabled == saved.smoothingEnabled);
     CHECK(wind::FloatNearlyEqual(loaded.smoothingStrength, saved.smoothingStrength));
+    CHECK(loaded.stylusSmoothingEnabled == saved.stylusSmoothingEnabled);
+    CHECK(wind::FloatNearlyEqual(loaded.stylusSmoothingStrength, saved.stylusSmoothingStrength));
     CHECK(wind::FloatNearlyEqual(loaded.drawingSensitivity, saved.drawingSensitivity));
     CHECK(loaded.sensitivityAlwaysWhileFrozen == saved.sensitivityAlwaysWhileFrozen);
     CHECK(loaded.eraserWholeStroke == saved.eraserWholeStroke);

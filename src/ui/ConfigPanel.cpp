@@ -143,44 +143,45 @@ constexpr int kCtlClose = 0;
 constexpr int kCtlTab0 = 1; // .. 5
 constexpr int kCtlHeader = 6;
 // Brush.
-constexpr int kCtlSmoothToggle = 7;
-constexpr int kCtlSmoothStrength = 8;
-constexpr int kCtlDrawingSensitivity = 9;
-constexpr int kCtlScopeSeg0 = 10; // .. 11 (While Drawing | Always)
-constexpr int kCtlHighlighterOpacity = 12;
-constexpr int kCtlEraserModeSeg0 = 13; // .. 14 (Partial | Full Trace)
-constexpr int kCtlPresetSeg0 = 15; // .. 17
-constexpr int kCtlPresetSmall = 18;
-constexpr int kCtlPresetMedium = 19;
-constexpr int kCtlPresetLarge = 20;
+constexpr int kCtlSmoothSourceSeg0 = 7; // .. 8 (Mouse | Stylus)
+constexpr int kCtlSmoothToggle = 9;
+constexpr int kCtlSmoothStrength = 10;
+constexpr int kCtlDrawingSensitivity = 11;
+constexpr int kCtlScopeSeg0 = 12; // .. 13 (While Drawing | Always)
+constexpr int kCtlHighlighterOpacity = 14;
+constexpr int kCtlEraserModeSeg0 = 15; // .. 16 (Partial | Full Trace)
+constexpr int kCtlPresetSeg0 = 17; // .. 19
+constexpr int kCtlPresetSmall = 20;
+constexpr int kCtlPresetMedium = 21;
+constexpr int kCtlPresetLarge = 22;
 // Shapes.
-constexpr int kCtlFillToggle = 21;
-constexpr int kCtlFillOpacity = 22;
-constexpr int kCtlDashedToggle = 23;
-constexpr int kCtlCornerRadius = 24;
-constexpr int kCtlDoubleArrowToggle = 25;
-constexpr int kCtlSnapToggle = 26;
-constexpr int kCtlSnapRadius = 27;
+constexpr int kCtlFillToggle = 23;
+constexpr int kCtlFillOpacity = 24;
+constexpr int kCtlDashedToggle = 25;
+constexpr int kCtlCornerRadius = 26;
+constexpr int kCtlDoubleArrowToggle = 27;
+constexpr int kCtlSnapToggle = 28;
+constexpr int kCtlSnapRadius = 29;
 // Colors.
-constexpr int kCtlSwatch0 = 28; // .. 33
-constexpr int kCtlSvSquare = 34;
-constexpr int kCtlHue = 35;
-constexpr int kCtlHexField = 36;
-constexpr int kCtlResetPalette = 37;
+constexpr int kCtlSwatch0 = 30; // .. 35
+constexpr int kCtlSvSquare = 36;
+constexpr int kCtlHue = 37;
+constexpr int kCtlHexField = 38;
+constexpr int kCtlResetPalette = 39;
 // Hotkeys (7 actions x 2 slots: Primary + Secondary).
-constexpr int kCtlHotkeyBind0 = 38;  // .. 51 (14 binding pills)
-constexpr int kCtlHotkeyClear0 = 52; // .. 65 (14 clear buttons)
-constexpr int kCtlResetHotkeys = 66;
+constexpr int kCtlHotkeyBind0 = 40;  // .. 53 (14 binding pills)
+constexpr int kCtlHotkeyClear0 = 54; // .. 67 (14 clear buttons)
+constexpr int kCtlResetHotkeys = 68;
 // Overlay.
-constexpr int kCtlGlowToggle = 67;
-constexpr int kCtlGlowIntensity = 68;
-constexpr int kCtlRememberCanvasToggle = 69;
-constexpr int kCtlPenPressureToggle = 70;
-constexpr int kCtlShowUiCaptureToggle = 71;
-constexpr int kCtlResetAll = 72;
+constexpr int kCtlGlowToggle = 69;
+constexpr int kCtlGlowIntensity = 70;
+constexpr int kCtlRememberCanvasToggle = 71;
+constexpr int kCtlPenPressureToggle = 72;
+constexpr int kCtlShowUiCaptureToggle = 73;
+constexpr int kCtlResetAll = 74;
 // Typeable readout pill of every slider (same order as kSliderControls).
-constexpr int kCtlReadout0 = 73; // .. 82
-constexpr int kCtlCount = 83;
+constexpr int kCtlReadout0 = 75; // .. 84
+constexpr int kCtlCount = 85;
 
 constexpr int kSliderControls[] = {
     kCtlSmoothStrength, kCtlDrawingSensitivity, kCtlHighlighterOpacity,
@@ -217,6 +218,7 @@ constexpr const wchar_t* kTabLabels[] = { L"Brush", L"Shapes", L"Colors", L"Hotk
 constexpr const wchar_t* kTabTitles[] = { L"Brush & Pen", L"Shapes", L"Color Palette",
                                           L"Shortcuts & Wheel", L"Overlay & Input" };
 constexpr const wchar_t* kPresetLabels[] = { L"Pen", L"Highlighter", L"Eraser" };
+constexpr const wchar_t* kSmoothSourceLabels[] = { L"Mouse", L"Stylus" };
 constexpr const wchar_t* kScopeLabels[] = { L"While Drawing", L"Always" };
 constexpr const wchar_t* kEraserModeLabels[] = { L"Partial", L"Full Trace" };
 constexpr const wchar_t* kHotkeyNames[] = {
@@ -262,6 +264,7 @@ DipRect SidebarTabRect(size_t index) {
 }
 
 // Brush tab.
+constexpr DipRect kSmoothSourceSegTrack{ kColR - 180.0f, 66.0f, kColR - 50.0f, 88.0f };
 constexpr DipRect kScopeLabelRect{ kColL, 186.0f, 350.0f, 208.0f };
 constexpr DipRect kScopeSegTrack{ kColR - 176.0f, 186.0f, kColR, 208.0f };
 constexpr DipRect kEraserModeLabelRect{ kColL, 264.0f, 350.0f, 286.0f };
@@ -416,7 +419,7 @@ int ControlTab(int control) {
     if (IsReadoutControl(control)) {
         control = SliderForReadout(control);
     }
-    if (control >= kCtlSmoothToggle && control <= kCtlPresetLarge) {
+    if (control >= kCtlSmoothSourceSeg0 && control <= kCtlPresetLarge) {
         return kTabBrush;
     }
     if (control >= kCtlFillToggle && control <= kCtlSnapRadius) {
@@ -1240,6 +1243,7 @@ void ConfigPanel::ComputeLayout(const MonitorInfo& monitor, float anchorTopYDip)
             set(first + i, DipRect{ l, track.t, l + w, track.b });
         }
     };
+    setSegments(kCtlSmoothSourceSeg0, 2, kSmoothSourceSegTrack);
     setSegments(kCtlPresetSeg0, 3, kPresetSegTrack);
     setSegments(kCtlScopeSeg0, 2, kScopeSegTrack);
     setSegments(kCtlEraserModeSeg0, 2, kEraserModeSegTrack);
@@ -1247,7 +1251,13 @@ void ConfigPanel::ComputeLayout(const MonitorInfo& monitor, float anchorTopYDip)
         DipRect row{};
         SliderLayout slider{};
         if (ToggleRowFor(id, row)) {
-            set(id, row);
+            if (id == kCtlSmoothToggle) {
+                // Keep the Mouse/Stylus segmented pill on the same row clickable
+                // without accidentally toggling the switch.
+                set(id, DipRect{ kColR - 44.0f, row.t - 2.0f, kColR, row.b + 2.0f });
+            } else {
+                set(id, row);
+            }
         } else if (SliderLayoutFor(id, slider)) {
             set(id, DipRect{ slider.track.l, slider.track.t - 3.0f, slider.track.r, slider.track.b + 3.0f });
             set(ReadoutForSlider(id), slider.readout);
@@ -2105,13 +2115,50 @@ void ConfigPanel::DrawSidebarIcon(ID2D1DeviceContext* context, size_t tab, D2D1_
     brush_->SetColor(color);
     switch (static_cast<int>(tab)) {
     case kTabBrush: {
-        // Minimal pen nib diagonal + tip dot.
-        context->DrawLine(Pt(c.x - 4.5f * s, c.y + 4.5f * s), Pt(c.x + 4.5f * s, c.y - 4.5f * s),
-                          brush_.Get(), sw, roundStroke_.Get());
-        context->DrawLine(Pt(c.x - 5.2f * s, c.y + 5.2f * s), Pt(c.x - 2.0f * s, c.y + 4.2f * s),
-                          brush_.Get(), sw, roundStroke_.Get());
-        context->DrawLine(Pt(c.x + 2.0f * s, c.y - 4.5f * s), Pt(c.x + 4.8f * s, c.y - 1.7f * s),
-                          brush_.Get(), sw, roundStroke_.Get());
+        // Angled artist paintbrush: tapered handle with rounded cap, ferrule
+        // band, and curved teardrop bristle tip pointing down-left.
+        const float bsw = 1.35f * s;
+        if (factory_) {
+            // Bristle tip (teardrop curve from ferrule to down-left tip).
+            ComPtr<ID2D1PathGeometry> bristles;
+            if (SUCCEEDED(factory_->CreatePathGeometry(&bristles))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(bristles->Open(&sink))) {
+                    sink->BeginFigure(Pt(c.x - 1.2f * s, c.y - 0.6f * s), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddBezier(D2D1::BezierSegment(Pt(c.x - 3.6f * s, c.y + 0.4f * s),
+                                                        Pt(c.x - 3.6f * s, c.y + 3.6f * s),
+                                                        Pt(c.x - 5.4f * s, c.y + 5.2f * s)));
+                    sink->AddBezier(D2D1::BezierSegment(Pt(c.x - 1.8f * s, c.y + 5.4f * s),
+                                                        Pt(c.x + 1.0f * s, c.y + 3.6f * s),
+                                                        Pt(c.x + 0.6f * s, c.y + 1.2f * s)));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if (SUCCEEDED(sink->Close())) {
+                        brush_->SetColor(WithAlpha(color, color.a * 0.24f));
+                        context->FillGeometry(bristles.Get(), brush_.Get());
+                        brush_->SetColor(color);
+                        context->DrawGeometry(bristles.Get(), brush_.Get(), bsw, roundStroke_.Get());
+                    }
+                }
+            }
+            // Diagonal handle from ferrule up-right with rounded end cap.
+            ComPtr<ID2D1PathGeometry> handle;
+            if (SUCCEEDED(factory_->CreatePathGeometry(&handle))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(handle->Open(&sink))) {
+                    sink->BeginFigure(Pt(c.x - 1.2f * s, c.y - 0.6f * s), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddLine(Pt(c.x + 3.5f * s, c.y - 5.3f * s));
+                    sink->AddBezier(D2D1::BezierSegment(Pt(c.x + 4.4f * s, c.y - 6.0f * s),
+                                                        Pt(c.x + 6.0f * s, c.y - 4.4f * s),
+                                                        Pt(c.x + 5.3f * s, c.y - 3.5f * s)));
+                    sink->AddLine(Pt(c.x + 0.6f * s, c.y + 1.2f * s));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if (SUCCEEDED(sink->Close())) {
+                        brush_->SetColor(color);
+                        context->DrawGeometry(handle.Get(), brush_.Get(), bsw, roundStroke_.Get());
+                    }
+                }
+            }
+        }
         break;
     }
     case kTabShapes: {
@@ -2254,8 +2301,16 @@ void ConfigPanel::DrawHeader(ID2D1DeviceContext* context) {
 }
 
 void ConfigPanel::DrawBrushTab(ID2D1DeviceContext* context) {
-    DrawToggle(context, kCtlSmoothToggle, L"Stroke Smoothing", config_.smoothingEnabled);
-    DrawSlider(context, kCtlSmoothStrength, L"Smoothing Strength");
+    const bool stylusSmooth = smoothSource_ == 1;
+    DrawToggle(context, kCtlSmoothToggle, L"Stroke Smoothing",
+               stylusSmooth ? config_.stylusSmoothingEnabled : config_.smoothingEnabled);
+    DrawSegmented(context,
+                  Px(kSmoothSourceSegTrack.l, kSmoothSourceSegTrack.t, kSmoothSourceSegTrack.r,
+                     kSmoothSourceSegTrack.b),
+                  kMiniTrackRadiusDip, kSmoothSourceLabels, std::size(kSmoothSourceLabels),
+                  smoothSource_, kCtlSmoothSourceSeg0, miniFormat_.Get());
+    DrawSlider(context, kCtlSmoothStrength,
+               stylusSmooth ? L"Stylus Smoothing Strength" : L"Mouse Smoothing Strength");
     DrawSlider(context, kCtlDrawingSensitivity, L"Drawing Sensitivity");
 
     // Sensitivity scope: only while a stroke is in progress, or always while frozen.
@@ -3025,7 +3080,13 @@ bool ConfigPanel::GetSlider(int control, SliderSpec& out) {
     out = SliderSpec{};
     switch (control) {
     case kCtlSmoothStrength:
-        out = SliderSpec{ &config_.smoothingStrength, 0.0f, 1.0f, 0.01f, kFmtPercent, config_.smoothingEnabled };
+        if (smoothSource_ == 1) {
+            out = SliderSpec{ &config_.stylusSmoothingStrength, 0.0f, 1.0f, 0.01f, kFmtPercent,
+                              config_.stylusSmoothingEnabled };
+        } else {
+            out = SliderSpec{ &config_.smoothingStrength, 0.0f, 1.0f, 0.01f, kFmtPercent,
+                              config_.smoothingEnabled };
+        }
         return true;
     case kCtlDrawingSensitivity:
         out = SliderSpec{ &config_.drawingSensitivity, kSensitivityMin, kSensitivityMax, kSensitivityStep,
@@ -3066,7 +3127,8 @@ bool ConfigPanel::GetSlider(int control, SliderSpec& out) {
 
 bool* ConfigPanel::GetToggle(int control) {
     switch (control) {
-    case kCtlSmoothToggle: return &config_.smoothingEnabled;
+    case kCtlSmoothToggle:
+        return smoothSource_ == 1 ? &config_.stylusSmoothingEnabled : &config_.smoothingEnabled;
     case kCtlFillToggle: return &config_.shapeFilled;
     case kCtlDashedToggle: return &config_.shapeDashed;
     case kCtlDoubleArrowToggle: return &config_.arrowDoubleHeaded;
@@ -3330,6 +3392,14 @@ void ConfigPanel::ActivateControl(int control) {
     }
     if (control >= kCtlTab0 && control < kCtlTab0 + static_cast<int>(kTabCount)) {
         SelectTab(static_cast<ConfigTab>(control - kCtlTab0));
+        return;
+    }
+    if (control == kCtlSmoothSourceSeg0 || control == kCtlSmoothSourceSeg0 + 1) {
+        const auto source = static_cast<size_t>(control - kCtlSmoothSourceSeg0);
+        if (source != smoothSource_) {
+            smoothSource_ = source;
+            Render();
+        }
         return;
     }
     if (control >= kCtlPresetSeg0 && control < kCtlPresetSeg0 + 3) {

@@ -2054,7 +2054,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
         lastPointerPos_ = pt;
-        strokeEngine_.BeginStroke(pt, shiftHeld, pressure, altHeld);
+        strokeEngine_.BeginStroke(pt, shiftHeld, pressure, altHeld, /*isStylus=*/true);
         return true;
     }
 

@@ -133,8 +133,10 @@ std::wstring FormatActionBinding(const ActionBinding& binding);
 // key=value lines in %APPDATA%\WindFreezeDraw\config.ini with zero dependencies.
 struct AppConfig {
     // --- Brush & Smoothing ---
-    bool smoothingEnabled = true;
+    bool smoothingEnabled = true;             // Mouse stroke smoothing
     float smoothingStrength = 0.50f;          // 0.0 (crisp/raw) .. 1.0 (silky stabilized)
+    bool stylusSmoothingEnabled = false;      // Stylus (Windows Ink) stroke smoothing
+    float stylusSmoothingStrength = 0.25f;    // 0.0 (crisp/raw) .. 1.0 (silky stabilized)
     float drawingSensitivity = 1.00f;         // 0.15x .. 2.50x cursor/mouse speed multiplier
     bool sensitivityAlwaysWhileFrozen = false;// false = only while drawing; true = always while frozen
     bool eraserWholeStroke = false;           // false = partial pixel erase; true = erase full trace on touch
@@ -192,6 +194,8 @@ struct AppConfig {
     void Sanitize() noexcept {
         const AppConfig defaults{};
         smoothingStrength = ClampSetting(smoothingStrength, 0.0f, 1.0f, defaults.smoothingStrength);
+        stylusSmoothingStrength =
+            ClampSetting(stylusSmoothingStrength, 0.0f, 1.0f, defaults.stylusSmoothingStrength);
         drawingSensitivity = ClampSetting(drawingSensitivity, 0.15f, 2.50f, defaults.drawingSensitivity);
         highlighterOpacity = ClampSetting(highlighterOpacity, 0.15f, 0.75f, defaults.highlighterOpacity);
 
@@ -247,6 +251,8 @@ inline bool FloatNearlyEqual(float a, float b) noexcept {
 inline bool operator==(const AppConfig& a, const AppConfig& b) noexcept {
     if (a.smoothingEnabled != b.smoothingEnabled ||
         !FloatNearlyEqual(a.smoothingStrength, b.smoothingStrength) ||
+        a.stylusSmoothingEnabled != b.stylusSmoothingEnabled ||
+        !FloatNearlyEqual(a.stylusSmoothingStrength, b.stylusSmoothingStrength) ||
         !FloatNearlyEqual(a.drawingSensitivity, b.drawingSensitivity) ||
         a.sensitivityAlwaysWhileFrozen != b.sensitivityAlwaysWhileFrozen ||
         a.eraserWholeStroke != b.eraserWholeStroke ||
