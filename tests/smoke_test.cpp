@@ -1058,24 +1058,26 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.EndStroke(D2D1::Point2F(300.0f, 220.0f), false);
         engine.SetTool(wind::ToolType::Lasso);
 
-        // Live pre-select aura while sweeping around A (before releasing LMB).
+        // Live pre-select alpha outline while sweeping around A (before releasing LMB).
         engine.BeginStroke(D2D1::Point2F(60.0f, 65.0f), false);
         engine.AddStrokePoint(D2D1::Point2F(320.0f, 65.0f), false);
         engine.AddStrokePoint(D2D1::Point2F(320.0f, 135.0f), false);
         engine.AddStrokePoint(D2D1::Point2F(60.0f, 135.0f), false);
         REQUIRE(renderAndRead());
-        CHECK(blueAt(190, 105) > 50); // live pre-select aura hugs A
-        CHECK(blueAt(190, 225) == 0); // B is untouched
-        // Cancelling the lasso erases the live pre-select aura cleanly.
+        CHECK(blueAt(190, 104) > 50); // crisp live pre-select outline hugs A
+        CHECK(blueAt(190, 110) < 35); // tight outline (not a wide blurry glow; only lasso fill)
+        CHECK(blueAt(190, 224) == 0); // B is untouched
+        // Cancelling the lasso erases the live pre-select outline cleanly.
         engine.CancelActiveStroke();
         REQUIRE(renderAndRead());
-        CHECK(blueAt(190, 105) == 0);
+        CHECK(blueAt(190, 104) == 0);
 
-        // Selected per-stroke aura + dashed selection box around A and B.
+        // Selected per-stroke alpha outline + dashed selection box around A and B.
         CHECK(engine.SelectAll());
         REQUIRE(renderAndRead());
-        CHECK(blueAt(190, 105) > 90); // bright aura beside A
-        CHECK(blueAt(190, 225) > 90); // bright aura beside B
+        CHECK(blueAt(190, 104) > 90); // crisp outline beside A
+        CHECK(blueAt(190, 224) > 90); // crisp outline beside B
+        CHECK(blueAt(190, 110) < 20); // crisp cutoff outside the outline band (no wide glow)
         CHECK(blueAt(190, 160) < 30); // empty interior between A and B has only faint box tint
         CHECK(blueAt(190, 100) < 30); // stroke interior is knocked out (pure red + faint box tint)
 

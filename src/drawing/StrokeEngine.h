@@ -327,14 +327,15 @@ private:
     ComPtr<ID2D1Bitmap> selectionAuraBitmap_;
     D2D1_RECT_F selectionAuraRect_{};   // whole-pixel canvas area at zero offset
     bool selectionAuraCacheTried_ = false;
-    // Live pre-select aura while sweeping a lasso loop: updated incrementally
-    // at frame boundaries so hovering strokes glow without stalling input.
+    // Live pre-select alpha outline while sweeping a lasso loop: updated
+    // incrementally at frame boundaries so hovering strokes highlight without stalling input.
     std::vector<size_t> preSelectedIndices_;
     bool lassoPreSelectDirty_ = false;
     ComPtr<ID2D1BitmapRenderTarget> preSelectMaskTarget_;
+    ComPtr<ID2D1BitmapRenderTarget> preSelectExpandedTarget_;
     ComPtr<ID2D1BitmapRenderTarget> preSelectAuraTarget_;
     ComPtr<ID2D1Bitmap> preSelectAuraBitmap_;
-    D2D1_RECT_F preSelectAuraRect_{};   // bounds of currently glowing pre-selected strokes
+    D2D1_RECT_F preSelectAuraRect_{};   // bounds of currently outlined pre-selected strokes
     bool preSelectAuraValid_ = false;
     std::vector<Stroke> clipboardStrokes_;
     int pasteSerial_ = 0; // consecutive pastes without a target point
