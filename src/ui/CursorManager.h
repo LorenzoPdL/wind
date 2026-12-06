@@ -58,6 +58,9 @@ public:
         0x00080000;  // TABLET_DISABLE_SMOOTHSCROLLING
     static void DisableWindowsInkFeedback(HWND hwnd) noexcept;
     static bool IsPenBarrelDown(const POINTER_PEN_INFO& penInfo) noexcept;
+    // No-op unless WIND_STYLUS_LOG=1 is set in the environment; appends
+    // timestamped pointer diagnostics to %TEMP%\wind_stylus.log when enabled.
+    static void StylusTrace(const wchar_t* fmt, ...) noexcept;
 
     // Toggles WS_EX_TRANSPARENT so dismissing DComp popups immediately become
     // click-through to Win32 hit-testing and WM_SETCURSOR on frame 0.

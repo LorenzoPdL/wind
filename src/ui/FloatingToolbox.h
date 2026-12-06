@@ -48,6 +48,7 @@ struct ToolboxCallbacks {
     // the user flicks over the dock.
     std::function<bool(POINT, bool)> onPenHoldUpdate;
     std::function<bool()> onPenHoldLeave;
+    bool* sharedPenBarrelDown = nullptr;
 };
 
 // Floating two-row drawing bar pinned to the top-center of the frozen monitor.

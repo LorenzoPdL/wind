@@ -747,7 +747,6 @@ bool RadialMenu::Show(const MonitorInfo& monitor,
     holdTracking_ = false;
     holdTrigger_ = RadialTrigger::TapOnly();
     penInRange_ = false;
-    penBarrelDown_ = false;
     penTrackingActive_ = false;
     activePenId_ = 0;
     lastPenScreenPt_ = anchorScreenPt;
@@ -830,7 +829,7 @@ bool RadialMenu::Show(const MonitorInfo& monitor,
         // contact, so PenBarrel tracks via native pointer forwarding instead.
         if (trigger.kind == RadialTrigger::Kind::PenBarrel) {
             penInRange_ = true;
-            penBarrelDown_ = true;
+            BarrelDown() = true;
             penTrackingActive_ = true;
             lastPenScreenPt_ = anchorScreenPt;
         } else {
@@ -884,11 +883,13 @@ bool RadialMenu::NotifyPenPointerUpdate(POINT screenPt, bool barrelDown) {
     }
     lastPenScreenPt_ = screenPt;
     penTrackingActive_ = true;
-    penBarrelDown_ = barrelDown;
+    BarrelDown() = barrelDown;
     POINT clientPt = screenPt;
     ScreenToClient(hwnd_, &clientPt);
     if (holdTrigger_.kind == RadialTrigger::Kind::PenBarrel) {
         if (!barrelDown) {
+            CursorManager::StylusTrace(L"Radial NotifyUpdate -> release at (%ld,%ld)",
+                                       screenPt.x, screenPt.y);
             FinishHoldRelease(clientPt);
             return true;
         }
@@ -908,10 +909,16 @@ bool RadialMenu::NotifyPenPointerLeave() {
     if (!IsPenHoldActive() || !hwnd_) {
         return false;
     }
+    CursorManager::StylusTrace(L"Radial NotifyLeave -> release at (%ld,%ld)",
+                               lastPenScreenPt_.x, lastPenScreenPt_.y);
     POINT clientPt = lastPenScreenPt_;
     ScreenToClient(hwnd_, &clientPt);
     FinishHoldRelease(clientPt);
     return true;
+}
+
+void RadialMenu::SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept {
+    sharedPenBarrelDown_ = sharedBarrelDown;
 }
 
 bool RadialMenu::IsHoldTriggerStillDown() const {
@@ -951,10 +958,11 @@ void RadialMenu::Dismiss() {
     }
 
     // Clear the hold first so the WM_CAPTURECHANGED from ReleaseCapture is a no-op.
+    // Do NOT clear BarrelDown() here: if the user dismissed via barrel press,
+    // the button is still physically held and must not re-open on the canvas.
     holdTracking_ = false;
     holdTrigger_ = RadialTrigger::TapOnly();
     penInRange_ = false;
-    penBarrelDown_ = false;
     penTrackingActive_ = false;
     activePenId_ = 0;
     pressed_ = Hit{};
@@ -990,7 +998,6 @@ void RadialMenu::HideImmediate() {
     holdTracking_ = false;
     holdTrigger_ = RadialTrigger::TapOnly();
     penInRange_ = false;
-    penBarrelDown_ = false;
     penTrackingActive_ = false;
     activePenId_ = 0;
     if (hwnd_) {
@@ -2341,6 +2348,17 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
         return false;
     }
     if (!visible_ || dismissing_) {
+        // Keep shared barrel state accurate even if a queued pointer message
+        // lands here during the 110 ms fade-out.
+        if (msg == WM_POINTERLEAVE && IS_POINTER_INRANGE_WPARAM(wParam) == 0) {
+            BarrelDown() = false;
+        } else if (msg == WM_POINTERUPDATE || msg == WM_POINTERDOWN || msg == WM_POINTERUP ||
+                   msg == WM_POINTERENTER) {
+            POINTER_PEN_INFO penInfo{};
+            if (GetPointerPenInfo(pointerId, &penInfo)) {
+                BarrelDown() = CursorManager::IsPenBarrelDown(penInfo);
+            }
+        }
         return true; // consume so pen input never promotes to mouse while fading
     }
 
@@ -2350,14 +2368,19 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
         POINTER_PEN_INFO penInfo{};
         if (GetPointerPenInfo(pointerId, &penInfo)) {
             const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
+            const bool secondBtnDown =
+                penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
             lastPenScreenPt_ = penInfo.pointerInfo.ptPixelLocation;
             if (IsHoldTracking()) {
                 NotifyPenPointerUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow);
                 return true;
             }
-            // Latch barrel state on entry so crossing from the canvas while
-            // barrel is already held does not look like a fresh press.
-            penBarrelDown_ = barrelNow;
+            const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+            BarrelDown() = barrelNow;
+            if (barrelEdge) {
+                Dismiss();
+                return true;
+            }
             POINT clientPt = penInfo.pointerInfo.ptPixelLocation;
             ScreenToClient(hwnd_, &clientPt);
             const Hit hit = HitTest(clientPt, false);
@@ -2374,7 +2397,6 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
         if (!GetPointerPenInfo(pointerId, &penInfo)) {
             return true;
         }
-        const bool wasInRange = penInRange_;
         penInRange_ = true;
         const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
         lastPenScreenPt_ = penInfo.pointerInfo.ptPixelLocation;
@@ -2384,9 +2406,10 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
         }
         const bool secondBtnDown =
             penInfo.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN;
-        const bool barrelEdge = (wasInRange && barrelNow && !penBarrelDown_) || secondBtnDown;
-        penBarrelDown_ = barrelNow;
+        const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+        BarrelDown() = barrelNow;
         if (barrelEdge) {
+            CursorManager::StylusTrace(L"Radial UPDATE(tap) barrelEdge -> Dismiss");
             Dismiss();
             return true;
         }
@@ -2414,13 +2437,13 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
             NotifyPenPointerUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow);
             return true;
         }
-        if ((!penBarrelDown_ && barrelNow) || secondBtnDown) {
-            penBarrelDown_ = true;
+        const bool barrelEdge = !BarrelDown() && (barrelNow || secondBtnDown);
+        BarrelDown() = barrelNow;
+        if (barrelEdge) {
             Dismiss();
             return true;
         }
         if (barrelNow) {
-            penBarrelDown_ = true;
             return true;
         }
         POINT clientPt = penInfo.pointerInfo.ptPixelLocation;
@@ -2443,7 +2466,7 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
             NotifyPenPointerUpdate(screenPt, barrelNow);
             return true;
         }
-        penBarrelDown_ = barrelNow;
+        BarrelDown() = barrelNow;
         if (activePenId_ == pointerId) {
             activePenId_ = 0;
             const Hit pressed = pressed_;
@@ -2465,6 +2488,9 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
     case WM_POINTERLEAVE: {
         const bool stillInRange = IS_POINTER_INRANGE_WPARAM(wParam) != 0;
         penInRange_ = false;
+        if (!stillInRange) {
+            BarrelDown() = false;
+        }
         if (IsPenHoldActive()) {
             // Only finish if the stylus physically left digitizer range; moving
             // past the disc edge onto FreezeCanvas keeps the flick hold alive.
@@ -2472,9 +2498,6 @@ bool RadialMenu::HandlePointerMessage(UINT msg, WPARAM wParam) {
                 NotifyPenPointerLeave();
             }
             return true;
-        }
-        if (!stillInRange) {
-            penBarrelDown_ = false;
         }
         if (!holdTracking_ && activePenId_ == 0 && pressed_.kind == HitKind::None) {
             wheelAccum_ = 0;

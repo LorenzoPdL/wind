@@ -2849,15 +2849,21 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_POINTERUPDATE:
     case WM_POINTERDOWN:
     case WM_POINTERUP: {
-        if (const auto onPenHoldUpdate = callbacks_.onPenHoldUpdate) {
+        const auto onPenHoldUpdate = callbacks_.onPenHoldUpdate;
+        if (onPenHoldUpdate || callbacks_.sharedPenBarrelDown != nullptr) {
             const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
             POINTER_INPUT_TYPE pointerType = PT_POINTER;
             if (GetPointerType(pointerId, &pointerType) && pointerType == PT_PEN) {
                 POINTER_PEN_INFO penInfo{};
-                if (GetPointerPenInfo(pointerId, &penInfo) &&
-                    onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation,
-                                    CursorManager::IsPenBarrelDown(penInfo))) {
-                    return 0;
+                if (GetPointerPenInfo(pointerId, &penInfo)) {
+                    const bool barrelNow = CursorManager::IsPenBarrelDown(penInfo);
+                    if (callbacks_.sharedPenBarrelDown != nullptr) {
+                        *callbacks_.sharedPenBarrelDown = barrelNow;
+                    }
+                    if (onPenHoldUpdate &&
+                        onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation, barrelNow)) {
+                        return 0;
+                    }
                 }
             }
         }
@@ -2921,12 +2927,18 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_POINTERLEAVE: {
-        if (const auto onPenHoldLeave = callbacks_.onPenHoldLeave) {
+        const auto onPenHoldLeave = callbacks_.onPenHoldLeave;
+        if (onPenHoldLeave || callbacks_.sharedPenBarrelDown != nullptr) {
             const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
             POINTER_INPUT_TYPE pointerType = PT_POINTER;
             if (GetPointerType(pointerId, &pointerType) && pointerType == PT_PEN &&
-                IS_POINTER_INRANGE_WPARAM(wParam) == 0 && onPenHoldLeave()) {
-                return 0;
+                IS_POINTER_INRANGE_WPARAM(wParam) == 0) {
+                if (callbacks_.sharedPenBarrelDown != nullptr) {
+                    *callbacks_.sharedPenBarrelDown = false;
+                }
+                if (onPenHoldLeave && onPenHoldLeave()) {
+                    return 0;
+                }
             }
         }
         // A pen lifted out of range over the dock leaves the OS cursor here,

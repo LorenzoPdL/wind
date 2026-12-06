@@ -2125,7 +2125,28 @@ bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
     CHECK(toolPickCount == 1);
     CHECK(pickedTool == wind::ToolType::Pen);
     CHECK(menu.IsDismissing());
+    // Shared barrel state must stay in sync across repeated open/release/dismiss
+    // cycles so consecutive barrel presses never drop every other press.
+    bool sharedBarrel = false;
+    menu.SetSharedPenBarrelState(&sharedBarrel);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(!sharedBarrel);
+        REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr,
+                          wind::RadialTrigger::PenBarrel(static_cast<UINT32>(50 + i))));
+        CHECK(sharedBarrel);
+        CHECK(menu.NotifyPenPointerUpdate(farTop, false));
+        CHECK(!sharedBarrel);
+        CHECK(menu.IsDismissing());
+        menu.HideImmediate();
+    }
+    // Dismissing while barrel is held (tap-mode barrel toggle) must NOT clear
+    // sharedBarrel so the canvas won't immediately re-open on the next frame.
+    sharedBarrel = true;
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::TapOnly()));
+    menu.Dismiss();
+    CHECK(sharedBarrel);
     menu.HideImmediate();
+    menu.SetSharedPenBarrelState(nullptr);
     CHECK(!menu.IsVisible());
     return true;
 }

@@ -104,6 +104,7 @@ private:
     UniqueHIcon trayIcon_;
 
     // Declaration order matters: UI windows & canvas are destroyed before the device they share.
+    bool penBarrelDown_ = false; // single authoritative barrel state shared by canvas & overlay UI
     GraphicsDevice graphics_;
     FreezeCanvas canvas_;
     FloatingToolbox toolbox_;

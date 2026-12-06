@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace wind {
@@ -187,6 +189,36 @@ void CursorManager::DisableWindowsInkFeedback(HWND hwnd) noexcept {
 bool CursorManager::IsPenBarrelDown(const POINTER_PEN_INFO& penInfo) noexcept {
     return (penInfo.penFlags & PEN_FLAG_BARREL) != 0 ||
            (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0;
+}
+
+void CursorManager::StylusTrace(const wchar_t* fmt, ...) noexcept {
+    static const int enabled = []() noexcept -> int {
+        wchar_t val[8]{};
+        const DWORD n = GetEnvironmentVariableW(L"WIND_STYLUS_LOG", val, 8);
+        return (n > 0 && val[0] == L'1') ? 1 : 0;
+    }();
+    if (!enabled || !fmt) {
+        return;
+    }
+    static wchar_t logPath[MAX_PATH]{};
+    if (logPath[0] == L'\0') {
+        const DWORD n = GetTempPathW(MAX_PATH, logPath);
+        if (n == 0 || n + 18 >= MAX_PATH) {
+            return;
+        }
+        wcscat_s(logPath, L"wind_stylus.log");
+    }
+    wchar_t body[512]{};
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf_s(body, _TRUNCATE, fmt, args);
+    va_end(args);
+
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, logPath, L"a, ccs=UTF-8") == 0 && fp) {
+        fwprintf(fp, L"[%08lu] %ls\n", static_cast<unsigned long>(GetTickCount()), body);
+        fclose(fp);
+    }
 }
 
 void CursorManager::SetWindowClickThrough(HWND hwnd, bool clickThrough) noexcept {

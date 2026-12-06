@@ -89,6 +89,9 @@ public:
     // Forwards native Windows Ink pen updates to an active RadialMenu hold
     // when the stylus flicks outside the disc or is implicitly captured here.
     void SetPenHoldCallbacks(PenHoldUpdateCallback onUpdate, PenHoldLeaveCallback onLeave);
+    // Shares one authoritative barrel-button state across canvas & overlay UI
+    // so crossing between windows never desyncs press/release edges.
+    void SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept;
     // True while the ConfigPanel records a hotkey or a text field has focus:
     // in-freeze keyboard / mouse-button shortcuts are then not dispatched.
     void SetUiCapturingInput(bool capturing);
@@ -284,6 +287,9 @@ private:
     bool penInvertedEraser_ = false;
     ToolType penPreInvertedTool_ = ToolType::Pen;
     bool penBarrelDown_ = false;
+    bool* sharedPenBarrelDown_ = nullptr;
+    bool& BarrelDown() noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
+    bool BarrelDown() const noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
     HANDLE cachedPenDevice_ = nullptr;
     RECT cachedPenDevRect_{};
     RECT cachedPenDispRect_{};

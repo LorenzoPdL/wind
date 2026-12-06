@@ -91,6 +91,7 @@ public:
     bool IsPenHoldActive() const noexcept;
     bool NotifyPenPointerUpdate(POINT screenPt, bool barrelDown);
     bool NotifyPenPointerLeave();
+    void SetSharedPenBarrelState(bool* sharedBarrelDown) noexcept;
     void Dismiss();       // ~110 ms scale-down + fade, then HideImmediate()
     void HideImmediate(); // hides and frees every GPU / composition resource
 
@@ -197,6 +198,9 @@ private:
     bool trackingMouse_ = false;
     bool penInRange_ = false;
     bool penBarrelDown_ = false;
+    bool* sharedPenBarrelDown_ = nullptr;
+    bool& BarrelDown() noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
+    bool BarrelDown() const noexcept { return sharedPenBarrelDown_ ? *sharedPenBarrelDown_ : penBarrelDown_; }
     bool penTrackingActive_ = false; // pen has driven hover during the current hold
     UINT32 activePenId_ = 0;
     POINT lastPenScreenPt_{};
