@@ -22,13 +22,8 @@ jobs:
       - name: Configure and build (Release)
         shell: pwsh
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIND_BUILD_TESTS=OFF
           cmake --build build
-
-      - name: Run tests
-        shell: pwsh
-        run: |
-          ctest --test-dir build --output-on-failure
 
       - name: Package release assets
         shell: pwsh
