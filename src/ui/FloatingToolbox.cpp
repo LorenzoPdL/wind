@@ -551,6 +551,7 @@ bool FloatingToolbox::EnsureWindow() {
         return false;
     }
     hwnd_ = hwnd;
+    CursorManager::DisableWindowsInkFeedback(hwnd_);
 
     // Before the window is ever shown: OBS Display Capture and Window Capture
     // both omit this window, while it stays visible on the physical monitor.
@@ -2838,6 +2839,31 @@ LRESULT CALLBACK FloatingToolbox::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 
 LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case CursorManager::kWmTabletQuerySystemGestureStatus:
+        return CursorManager::kTabletDisableGestures;
+
+    case WM_POINTERACTIVATE:
+        return PA_NOACTIVATE;
+
+    case WM_POINTERENTER:
+    case WM_POINTERUPDATE:
+    case WM_POINTERDOWN:
+    case WM_POINTERUP: {
+        if (const auto onPenHoldUpdate = callbacks_.onPenHoldUpdate) {
+            const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
+            POINTER_INPUT_TYPE pointerType = PT_POINTER;
+            if (GetPointerType(pointerId, &pointerType) && pointerType == PT_PEN) {
+                POINTER_PEN_INFO penInfo{};
+                if (GetPointerPenInfo(pointerId, &penInfo) &&
+                    onPenHoldUpdate(penInfo.pointerInfo.ptPixelLocation,
+                                    CursorManager::IsPenBarrelDown(penInfo))) {
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
+
     case WM_MOUSEACTIVATE:
         // Never take activation: a click must not steal focus from (or
         // minimize) a borderless fullscreen game.
@@ -2894,7 +2920,15 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    case WM_POINTERLEAVE:
+    case WM_POINTERLEAVE: {
+        if (const auto onPenHoldLeave = callbacks_.onPenHoldLeave) {
+            const UINT32 pointerId = GET_POINTERID_WPARAM(wParam);
+            POINTER_INPUT_TYPE pointerType = PT_POINTER;
+            if (GetPointerType(pointerId, &pointerType) && pointerType == PT_PEN &&
+                IS_POINTER_INRANGE_WPARAM(wParam) == 0 && onPenHoldLeave()) {
+                return 0;
+            }
+        }
         // A pen lifted out of range over the dock leaves the OS cursor here,
         // so no WM_MOUSELEAVE follows until it reappears elsewhere.
         if (pressedIndex_ < 0) {
@@ -2902,6 +2936,7 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             SetInteraction(-1, -1);
         }
         break; // DefWindowProc still handles the pointer message
+    }
 
     case WM_MOUSELEAVE:
         trackingMouse_ = false;

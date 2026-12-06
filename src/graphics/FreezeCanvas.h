@@ -56,6 +56,8 @@ public:
     using KeyUpCallback = std::function<bool(UINT)>;
     using PointerDownCallback = std::function<void()>;
     using CursorRefreshCallback = std::function<void()>;
+    using PenHoldUpdateCallback = std::function<bool(POINT, bool)>;
+    using PenHoldLeaveCallback = std::function<bool()>;
 
     FreezeCanvas() = default;
     ~FreezeCanvas();
@@ -84,6 +86,9 @@ public:
     // Routes non-motion cursor refreshes (tool/size/pen transitions) through
     // AppController's Z-order WM_SETCURSOR resolver.
     void SetCursorRefreshCallback(CursorRefreshCallback cb);
+    // Forwards native Windows Ink pen updates to an active RadialMenu hold
+    // when the stylus flicks outside the disc or is implicitly captured here.
+    void SetPenHoldCallbacks(PenHoldUpdateCallback onUpdate, PenHoldLeaveCallback onLeave);
     // True while the ConfigPanel records a hotkey or a text field has focus:
     // in-freeze keyboard / mouse-button shortcuts are then not dispatched.
     void SetUiCapturingInput(bool capturing);
@@ -241,6 +246,8 @@ private:
     KeyUpCallback onKeyUp_;
     PointerDownCallback onLeftDown_;
     CursorRefreshCallback onCursorRefresh_;
+    PenHoldUpdateCallback onPenHoldUpdate_;
+    PenHoldLeaveCallback onPenHoldLeave_;
     HWND hwnd_ = nullptr;
     HWND keyboardHwnd_ = nullptr;
     HWND previousForeground_ = nullptr;

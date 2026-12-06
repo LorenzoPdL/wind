@@ -105,19 +105,22 @@ inline bool operator!=(const ActionBinding& a, const ActionBinding& b) noexcept 
     return !(a == b);
 }
 
-// Identifies which key or mouse button opened the cursor radial menu so
-// hold-to-flick tracks the matching release cleanly.
+// Identifies which key, mouse button, or stylus barrel opened the cursor radial
+// menu so hold-to-flick tracks the matching release cleanly.
 struct RadialTrigger {
-    enum class Kind { TapOnly = 0, MouseButton = 1, Key = 2 };
+    enum class Kind { TapOnly = 0, MouseButton = 1, Key = 2, PenBarrel = 3 };
     Kind kind = Kind::TapOnly;
-    UINT code = 0; // MouseBindButton value for MouseButton, virtual-key code for Key
+    UINT code = 0; // MouseBindButton for MouseButton, vk for Key, pointerId for PenBarrel
 
     static constexpr RadialTrigger TapOnly() noexcept { return RadialTrigger{ Kind::TapOnly, 0 }; }
     static constexpr RadialTrigger Mouse(MouseBindButton btn) noexcept {
         return RadialTrigger{ Kind::MouseButton, static_cast<UINT>(btn) };
     }
     static constexpr RadialTrigger Key(UINT vk) noexcept { return RadialTrigger{ Kind::Key, vk }; }
-    bool IsHold() const noexcept { return kind != Kind::TapOnly && code != 0; }
+    static constexpr RadialTrigger PenBarrel(UINT32 pointerId) noexcept {
+        return RadialTrigger{ Kind::PenBarrel, pointerId };
+    }
+    bool IsHold() const noexcept { return kind != Kind::TapOnly && (kind == Kind::PenBarrel || code != 0); }
 };
 
 // Human-readable display label (e.g. "Alt + `", "Ctrl + Z", "Right Click", "Mouse 4", "Unbound").

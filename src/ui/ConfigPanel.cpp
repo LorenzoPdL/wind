@@ -803,6 +803,7 @@ bool ConfigPanel::EnsureWindow() {
         return false;
     }
     hwnd_ = hwnd;
+    CursorManager::DisableWindowsInkFeedback(hwnd_);
 
     // Before the window is ever shown: OBS never captures the panel.
     captureAffinity_.Apply(hwnd_, config_.showUiInCapture, L"ConfigPanel");
@@ -4106,6 +4107,12 @@ LRESULT CALLBACK ConfigPanel::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 LRESULT ConfigPanel::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case CursorManager::kWmTabletQuerySystemGestureStatus:
+        return CursorManager::kTabletDisableGestures;
+
+    case WM_POINTERACTIVATE:
+        return PA_NOACTIVATE;
+
     case WM_MOUSEACTIVATE:
         // Never take activation: no focus steal, no fullscreen-game minimize,
         // no VRR / FreeSync disruption.

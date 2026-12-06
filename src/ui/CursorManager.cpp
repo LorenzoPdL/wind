@@ -156,6 +156,39 @@ bool CursorManager::IsPenOrTouchMouseMessage() noexcept {
     return (static_cast<DWORD>(GetMessageExtraInfo()) & kSignatureMask) == kPenOrTouchSignature;
 }
 
+bool CursorManager::IsPenMouseMessage() noexcept {
+    constexpr DWORD kPenMask = 0xFFFFFF80u;
+    constexpr DWORD kPenSignature = 0xFF515700u;
+    return (static_cast<DWORD>(GetMessageExtraInfo()) & kPenMask) == kPenSignature;
+}
+
+void CursorManager::DisableWindowsInkFeedback(HWND hwnd) noexcept {
+    if (!hwnd) {
+        return;
+    }
+    constexpr FEEDBACK_TYPE kFeedbacks[] = {
+        FEEDBACK_PEN_BARRELVISUALIZATION,
+        FEEDBACK_PEN_TAP,
+        FEEDBACK_PEN_DOUBLETAP,
+        FEEDBACK_PEN_PRESSANDHOLD,
+        FEEDBACK_PEN_RIGHTTAP,
+        FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+        FEEDBACK_TOUCH_TAP,
+        FEEDBACK_TOUCH_DOUBLETAP,
+        FEEDBACK_TOUCH_PRESSANDHOLD,
+        FEEDBACK_TOUCH_RIGHTTAP,
+    };
+    BOOL enabled = FALSE;
+    for (const FEEDBACK_TYPE fb : kFeedbacks) {
+        SetWindowFeedbackSetting(hwnd, fb, 0, sizeof(enabled), &enabled);
+    }
+}
+
+bool CursorManager::IsPenBarrelDown(const POINTER_PEN_INFO& penInfo) noexcept {
+    return (penInfo.penFlags & PEN_FLAG_BARREL) != 0 ||
+           (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0;
+}
+
 void CursorManager::SetWindowClickThrough(HWND hwnd, bool clickThrough) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
