@@ -42,7 +42,7 @@ public:
     bool HasPendingCanvasRender() const;
     bool HasLatencyTokenHeld() const;
     HANDLE GetFrameLatencyWaitableObject() const;
-    void FlushPendingCanvasRender(bool alreadyWaitedForLatency);
+    void FlushPendingCanvasRender(bool alreadyWaitedForLatency, bool waitForLatency = true);
 
     const std::wstring& GetHotkeyLabel() const noexcept { return hotkeyLabel_; }
 
@@ -69,6 +69,7 @@ private:
     void ShowHotkeyInfo();
     void ToggleConfigPanel(bool fromTray, ConfigTab initialTab = ConfigTab::Brush);
     void ApplyConfig(const AppConfig& config, bool persist);
+    void FlushPendingConfigSave();
     void SyncToolboxState();
     bool IsConfigPanelOpen() const;
     bool IsPointOverOverlayUi(POINT screenPt) const;
@@ -92,6 +93,7 @@ private:
     bool trayIconAdded_ = false;
     bool menuOpen_ = false;
     bool hotkeyInfoOpen_ = false;
+    bool configSavePending_ = false;
     bool shuttingDown_ = false;
     std::uint64_t activationGeneration_ = 0;
 

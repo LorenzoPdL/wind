@@ -972,7 +972,7 @@ bool FloatingToolbox::Show(const MonitorInfo& monitor, const ToolState& state, I
 
     // Already on this monitor: refresh state, and if an exit animation is in
     // flight, cancel it and glide back in from wherever the pill currently is.
-    if (visible_ && swapChain_ && SameMonitor(monitor, monitor_)) {
+    if (visible_ && surface_ && SameMonitor(monitor, monitor_)) {
         if (dismissing_) {
             KillTimer(hwnd_, kExitTimerId);
             dismissing_ = false;
@@ -1020,7 +1020,7 @@ bool FloatingToolbox::Show(const MonitorInfo& monitor, const ToolState& state, I
     if (backdropBitmap) {
         BakeBackdrop(backdropBitmap);
     }
-    if (!Render() || !StartMotion(visualRestY_, 1.0f, true, false)) {
+    if (!Render(false) || !StartMotion(visualRestY_, 1.0f, true, false)) {
         ReleaseResources();
         graphics_->TrimMemory();
         return false;
@@ -1041,7 +1041,7 @@ void FloatingToolbox::Dismiss() {
     if (!visible_ || dismissing_) {
         return;
     }
-    if (!hwnd_ || !swapChain_) {
+    if (!hwnd_ || !surface_) {
         HideImmediate();
         return;
     }
@@ -1079,7 +1079,7 @@ void FloatingToolbox::HideImmediate() {
         CursorManager::SetWindowClickThrough(hwnd_, false);
     }
 
-    const bool hadResources = swapChain_ || dcompTarget_;
+    const bool hadResources = surface_ || dcompTarget_;
     ReleaseResources();
     if (hadResources && graphics_) {
         graphics_->TrimMemory();
@@ -1126,7 +1126,7 @@ void FloatingToolbox::UpdateState(const ToolState& state) {
     if (pressedIndex_ >= 0 && !IsControlInteractive(static_cast<size_t>(pressedIndex_))) {
         pressedIndex_ = -1;
     }
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
 }
@@ -1140,7 +1140,7 @@ void FloatingToolbox::UpdatePalette(const std::array<D2D1_COLOR_F, kColorPalette
             changed = true;
         }
     }
-    if (changed && visible_ && swapChain_) {
+    if (changed && visible_ && surface_) {
         Render();
     }
 }
@@ -1153,7 +1153,7 @@ void FloatingToolbox::UpdateConfig(const AppConfig& config) {
     const bool visualChanged = !SameVisualConfig(next, config_);
     config_ = next; // non-visual fields (hotkeys, glow, ...) are kept silently
     captureAffinity_.Apply(hwnd_, config_.showUiInCapture, L"FloatingToolbox");
-    if (visualChanged && visible_ && swapChain_) {
+    if (visualChanged && visible_ && surface_) {
         Render();
     }
 }
@@ -1425,42 +1425,29 @@ void FloatingToolbox::LayoutRow2() {
 bool FloatingToolbox::AllocateResources() {
     ID2D1DeviceContext* context = graphics_->GetD2DContext();
     IDCompositionDevice* dcomp = graphics_->GetDCompDevice();
-
-    // 1. Small premultiplied-alpha composition swap chain.
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = swapWidth_;
-    desc.Height = swapHeight_;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.Stereo = FALSE;
-    desc.SampleDesc = { 1, 0 };
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-    desc.Flags = 0;
-
-    HRESULT hr = graphics_->GetDXGIFactory()->CreateSwapChainForComposition(
-        graphics_->GetD3DDevice(), &desc, nullptr, &swapChain_);
-    if (FAILED(hr)) {
-        DebugLogHr(L"FloatingToolbox: CreateSwapChainForComposition", hr);
+    if (!context || !dcomp) {
         return false;
     }
 
-    // 2. D2D view of the back buffer.
-    ComPtr<IDXGISurface> backBuffer;
-    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    // 1. DirectComposition surface + offscreen D2D bitmap. Using IDCompositionSurface
+    //    instead of a flip-model swap chain prevents UI overlays (especially when
+    //    showUiInCapture clears WDA_EXCLUDEFROMCAPTURE) from getting promoted to MPO
+    //    planes and triggering FreeSync/VRR refresh drops or Present(0, 0) stalls.
+    HRESULT hr = dcomp->CreateSurface(swapWidth_, swapHeight_, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      DXGI_ALPHA_MODE_PREMULTIPLIED, &surface_);
     if (FAILED(hr)) {
-        DebugLogHr(L"FloatingToolbox: IDXGISwapChain1::GetBuffer", hr);
+        DebugLogHr(L"FloatingToolbox: CreateSurface", hr);
         return false;
     }
+
+    // 2. Offscreen D2D render target (must remain drawable so PresentBitmapToDCompSurface can blit it).
     const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
-    hr = context->CreateBitmapFromDxgiSurface(backBuffer.Get(), &props, &backBitmap_);
+    hr = context->CreateBitmap(D2D1::SizeU(swapWidth_, swapHeight_), nullptr, 0, &props, &backBitmap_);
     if (FAILED(hr)) {
-        DebugLogHr(L"FloatingToolbox: CreateBitmapFromDxgiSurface", hr);
+        DebugLogHr(L"FloatingToolbox: CreateBitmap", hr);
         return false;
     }
 
@@ -1582,7 +1569,7 @@ bool FloatingToolbox::AllocateResources() {
         return false;
     }
 
-    hr = contentVisual_->SetContent(swapChain_.Get());
+    hr = contentVisual_->SetContent(surface_.Get());
     if (SUCCEEDED(hr)) {
         hr = contentVisual_->SetOffsetX(0.0f);
     }
@@ -1664,7 +1651,7 @@ void FloatingToolbox::ReleaseResources() {
     glassStops_.Reset();
     brush_.Reset();
     backBitmap_.Reset();
-    swapChain_.Reset();
+    surface_.Reset();
 }
 
 // Tiny crisp readout face for the Row 2 pills ("6 px", "35%", "32 px"):
@@ -2203,8 +2190,8 @@ void FloatingToolbox::DrawReadout(ID2D1DeviceContext* context, const D2D1_RECT_F
     context->DrawTextLayout(Pt(pill.left, pill.top), layout.Get(), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
 
-bool FloatingToolbox::Render() {
-    if (!swapChain_ || !backBitmap_ || !brush_) {
+bool FloatingToolbox::Render(bool commit) {
+    if (!surface_ || !backBitmap_ || !brush_) {
         return false;
     }
     captureAffinity_.Apply(hwnd_, config_.showUiInCapture, L"FloatingToolbox");
@@ -2505,13 +2492,8 @@ bool FloatingToolbox::Render() {
         return false;
     }
 
-    // DWM always composes DirectComposition swap chains tear-free. With
-    // SyncInterval=0, a newer frame replaces one not yet shown instead of
-    // waiting for a vblank, so the UI thread (which also pumps canvas ink input)
-    // never waits on a vblank to present toolbox animation frames.
-    hr = swapChain_->Present(0, 0);
-    if (FAILED(hr)) {
-        DebugLogHr(IsDeviceLostHr(hr) ? L"FloatingToolbox: Present (device lost)" : L"FloatingToolbox: Present", hr);
+    if (!graphics_->PresentBitmapToDCompSurface(surface_.Get(), backBitmap_.Get(), swapWidth_, swapHeight_,
+                                                commit, L"FloatingToolbox")) {
         return false;
     }
     ++presentCount_;
@@ -2649,7 +2631,7 @@ void FloatingToolbox::SetInteraction(int hovered, int pressed) {
     }
     hoveredIndex_ = hovered;
     pressedIndex_ = pressed;
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
 }
@@ -2661,7 +2643,7 @@ void FloatingToolbox::CommitConfig(const AppConfig& next) {
         return; // e.g. already clamped at a limit
     }
     config_ = next;
-    if (visible_ && swapChain_) {
+    if (visible_ && surface_) {
         Render();
     }
     // Copy both callbacks first: either may call Shutdown(), which clears callbacks_.
@@ -2954,7 +2936,7 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const int steps = wheelAccum_ / WHEEL_DELTA;
         wheelAccum_ -= steps * WHEEL_DELTA;
         const bool fast = (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0;
-        if (!ApplyWheelSteps(static_cast<size_t>(hit), steps, fast) && hoverMoved && visible_ && swapChain_) {
+        if (!ApplyWheelSteps(static_cast<size_t>(hit), steps, fast) && hoverMoved && visible_ && surface_) {
             Render(); // hover moved without a value change (or at a limit)
         }
         return 0;
@@ -2994,7 +2976,7 @@ LRESULT FloatingToolbox::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (activate) {
             ActivateControl(static_cast<size_t>(pressed));
         }
-        if (changed && presentCount_ == presentsBefore && visible_ && !dismissing_ && swapChain_) {
+        if (changed && presentCount_ == presentsBefore && visible_ && !dismissing_ && surface_) {
             Render();
         }
         if (const auto cb = callbacks_.onCursorRefresh) {

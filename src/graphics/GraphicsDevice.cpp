@@ -140,7 +140,22 @@ bool GraphicsDevice::Initialize() {
     d2dContext_->SetDpi(96.0f, 96.0f);
     d2dContext_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
 
-    hr = DCompositionCreateDevice(dxgiDevice_.Get(), IID_PPV_ARGS(&dcompDevice_));
+    // DCompositionCreateDevice3 exposes filter effects (IDCompositionColorMatrixEffect)
+    // so FreezeCanvas can remain DWM shader-composed even on WDDM 3.2+ hardware that
+    // accelerates opacity in MPO planes.
+    ComPtr<IDCompositionDesktopDevice> desktopDevice;
+    hr = DCompositionCreateDevice3(d2dDevice_.Get(), IID_PPV_ARGS(&desktopDevice));
+    if (SUCCEEDED(hr) && desktopDevice) {
+        hr = desktopDevice.As(&dcompDevice3_);
+        if (SUCCEEDED(hr)) {
+            hr = desktopDevice.As(&dcompDevice_);
+        }
+    }
+    if (FAILED(hr) || !dcompDevice3_ || !dcompDevice_) {
+        dcompDevice3_.Reset();
+        dcompDevice_.Reset();
+        hr = DCompositionCreateDevice(dxgiDevice_.Get(), IID_PPV_ARGS(&dcompDevice_));
+    }
     if (FAILED(hr)) {
         DebugLogHr(L"GraphicsDevice: DCompositionCreateDevice", hr);
         Shutdown();
@@ -160,6 +175,7 @@ void GraphicsDevice::Shutdown() {
         d3dContext_->Flush();
     }
 
+    dcompDevice3_.Reset();
     dcompDevice_.Reset();
     d2dContext_.Reset();
     d2dDevice_.Reset();
@@ -206,6 +222,86 @@ void GraphicsDevice::TrimMemory() const {
     }
 }
 
+bool GraphicsDevice::PresentBitmapToDCompSurface(IDCompositionSurface* surface,
+                                                 ID2D1Bitmap1* source,
+                                                 UINT width,
+                                                 UINT height,
+                                                 bool commit,
+                                                 const wchar_t* owner) const {
+    if (!d2dContext_ || !dcompDevice_ || !surface || !source || width == 0 || height == 0) {
+        return false;
+    }
+
+    const wchar_t* tag = (owner != nullptr) ? owner : L"GraphicsDevice";
+    const auto logHr = [tag](const wchar_t* step, HRESULT hr) {
+        wchar_t context[128]{};
+        swprintf_s(context, L"%ls: %ls", tag, step);
+        DebugLogHr(context, hr);
+    };
+
+    POINT offset{};
+    ComPtr<IDXGISurface> dxgiSurface;
+    HRESULT hr = surface->BeginDraw(nullptr, IID_PPV_ARGS(&dxgiSurface), &offset);
+    if (FAILED(hr)) {
+        logHr(IsDeviceLostHr(hr) ? L"IDCompositionSurface::BeginDraw (device lost)"
+                                 : L"IDCompositionSurface::BeginDraw",
+              hr);
+        return false;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 targetProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap1> target;
+    hr = d2dContext_->CreateBitmapFromDxgiSurface(dxgiSurface.Get(), &targetProps, &target);
+    if (FAILED(hr)) {
+        dxgiSurface.Reset();
+        surface->EndDraw();
+        logHr(IsDeviceLostHr(hr) ? L"CreateBitmapFromDxgiSurface (device lost)"
+                                 : L"CreateBitmapFromDxgiSurface",
+              hr);
+        return false;
+    }
+
+    const float ox = static_cast<float>(offset.x);
+    const float oy = static_cast<float>(offset.y);
+    const D2D1_RECT_F dest = D2D1::RectF(ox, oy, ox + static_cast<float>(width), oy + static_cast<float>(height));
+
+    d2dContext_->SetTarget(target.Get());
+    d2dContext_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->BeginDraw();
+    d2dContext_->PushAxisAlignedClip(dest, D2D1_ANTIALIAS_MODE_ALIASED);
+    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    d2dContext_->DrawBitmap(source, &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
+    d2dContext_->PopAxisAlignedClip();
+    hr = d2dContext_->EndDraw();
+    d2dContext_->SetTarget(nullptr);
+
+    // DCompositionSurface::EndDraw fails if any wrapper still references the atlas DXGISurface.
+    target.Reset();
+    dxgiSurface.Reset();
+    const HRESULT endHr = surface->EndDraw();
+    if (FAILED(hr)) {
+        logHr(IsDeviceLostHr(hr) ? L"surface EndDraw (device lost)" : L"surface EndDraw", hr);
+        return false;
+    }
+    if (FAILED(endHr)) {
+        logHr(IsDeviceLostHr(endHr) ? L"IDCompositionSurface::EndDraw (device lost)"
+                                    : L"IDCompositionSurface::EndDraw",
+              endHr);
+        return false;
+    }
+    if (commit) {
+        hr = dcompDevice_->Commit();
+        if (FAILED(hr)) {
+            logHr(L"IDCompositionDevice::Commit", hr);
+            return false;
+        }
+    }
+    return true;
+}
+
 ID3D11Device* GraphicsDevice::GetD3DDevice() const {
     return d3dDevice_.Get();
 }
@@ -236,6 +332,10 @@ ID2D1DeviceContext* GraphicsDevice::GetD2DContext() const {
 
 IDCompositionDevice* GraphicsDevice::GetDCompDevice() const {
     return dcompDevice_.Get();
+}
+
+IDCompositionDevice3* GraphicsDevice::GetDCompDevice3() const {
+    return dcompDevice3_.Get();
 }
 
 } // namespace wind
