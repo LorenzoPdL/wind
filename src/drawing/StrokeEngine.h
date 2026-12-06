@@ -129,7 +129,9 @@ public:
 
     // Called by FreezeCanvas::RenderLayers() right after drawing Layer 3 (inkTarget):
     // Draws active Highlighter/Shape preview and/or Eraser cursor ring directly onto the canvas target.
-    void RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext) const;
+    // Passing `clipRect` lets live Highlighter overlays build geometry only for segments touching the dirty region.
+    void RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext,
+                           const D2D1_RECT_F* clipRect = nullptr) const;
 
     bool HasPendingUpdate() const noexcept;
     // True while any pointer drag is in progress (ink stroke or Lasso drag).
@@ -266,7 +268,8 @@ private:
     void PushHistory(HistoryAction action);
 
     bool ComputePreviewBounds(D2D1_RECT_F& bounds) const;
-    void RefreshPreview(bool incrementalHighlighter);
+    void RefreshPreview(bool incrementalHighlighter, const D2D1_POINT_2F* previousTentative = nullptr);
+    void RefreshHighlighterTentative(bool prevValid, D2D1_POINT_2F prevPt);
     void RefreshEraserRing();
     float EraserRingRadius() const noexcept;
     bool FindSnapTarget(D2D1_POINT_2F pt, D2D1_POINT_2F& outTarget,
@@ -327,6 +330,14 @@ private:
     float emaAlpha_ = 1.0f;        // 1.0 = stabilizer off
     bool activeHasPressure_ = false;
     float lastPressure_ = 0.5f;
+    // Provisional sub-spacing tip: tracks the latest EMA-filtered position while
+    // closer than minPointSpacing_ to activeStroke_.points.back(), so Pen and
+    // Highlighter advance every vblank without altering recorded stroke points.
+    D2D1_POINT_2F tentativePoint_{};
+    float tentativePressure_ = 0.5f;
+    bool tentativeValid_ = false;
+    mutable std::vector<D2D1_POINT_2F> liveOverlayPts_;
+    mutable std::vector<float> liveOverlayPressures_;
 
     // Accumulated invalidation, consumed by FlushToInkTarget().
     D2D1_RECT_F pendingDirtyRect_{};

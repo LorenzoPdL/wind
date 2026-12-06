@@ -36,6 +36,9 @@ constexpr float kEmaMinStrength = 0.05f;
 constexpr float kEmaStrengthWeight = 0.68f;
 // The exact release point is always recorded unless it duplicates the last one.
 constexpr float kFinalPointEpsilon = 0.5f;
+// Minimum shift (px) or pressure delta from the last dirtied provisional tip.
+constexpr float kTentativeMinDelta = 0.20f;
+constexpr float kTentativePressureEpsilon = 0.005f;
 
 // Shape styles.
 constexpr float kMinCornerRadius = 0.5f;                  // below this a Rectangle stays sharp
@@ -745,6 +748,120 @@ void DrawFreehand(const DrawContext& dc, float width, bool smoothed, PointSpan p
         return;
     }
     DrawSegments(dc, expandedWidth, smoothed, pts, 0, pts.size() - 1, true);
+}
+
+D2D1_RECT_F PadPoint(D2D1_POINT_2F pt, float pad) noexcept
+{
+    return D2D1::RectF(pt.x - pad, pt.y - pad, pt.x + pad, pt.y + pad);
+}
+
+// Draws only the runs of freehand pieces whose bounds (padded by max stroke
+// radius) intersect `clipRect`, extending each run by one piece on each side so
+// joins and round caps inside `clipRect` are identical to DrawFreehand(). All
+// visible non-pressure runs share one PathGeometry so translucent self-overlaps
+// composite uniformly without O(N) tessellation per frame on long strokes.
+void DrawFreehandClipped(const DrawContext& dc, float width, bool smoothed, PointSpan pts, PressureSpan pressures,
+                         const D2D1_RECT_F* clipRect)
+{
+    if (clipRect == nullptr || pts.size() <= 2) {
+        DrawFreehand(dc, width, smoothed, pts, pressures);
+        return;
+    }
+    const bool hasPressure = !pressures.empty() && pressures.size() == pts.size();
+    const float pad = StrokePad(EffectiveMaxWidth(width, hasPressure));
+    const D2D1_RECT_F cull = D2D1::RectF(clipRect->left - pad, clipRect->top - pad,
+                                         clipRect->right + pad, clipRect->bottom + pad);
+    const size_t n = pts.size() - 1;
+
+    const auto hits2 = [&cull](D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept {
+        return std::max(a.x, b.x) >= cull.left && std::min(a.x, b.x) <= cull.right &&
+               std::max(a.y, b.y) >= cull.top && std::min(a.y, b.y) <= cull.bottom;
+    };
+    const auto hits3 = [&cull](D2D1_POINT_2F a, D2D1_POINT_2F b, D2D1_POINT_2F c) noexcept {
+        return std::max(a.x, std::max(b.x, c.x)) >= cull.left && std::min(a.x, std::min(b.x, c.x)) <= cull.right &&
+               std::max(a.y, std::max(b.y, c.y)) >= cull.top && std::min(a.y, std::min(b.y, c.y)) <= cull.bottom;
+    };
+
+    thread_local std::vector<std::pair<size_t, size_t>> runs;
+    runs.clear();
+    for (size_t k = 0; k <= n; ++k) {
+        bool hit = false;
+        if (k == 0) {
+            hit = hits2(pts[0], Mid(pts[0], pts[1]));
+        } else if (k < n) {
+            hit = hits3(Mid(pts[k - 1], pts[k]), pts[k], Mid(pts[k], pts[k + 1]));
+        } else {
+            hit = hits2(Mid(pts[n - 1], pts[n]), pts[n]);
+        }
+        if (!hit) {
+            continue;
+        }
+        const size_t lo = (k > 0) ? (k - 1) : 0;
+        const size_t hi = std::min(k + 1, n);
+        if (!runs.empty() && lo <= runs.back().second + 1) {
+            runs.back().second = std::max(runs.back().second, hi);
+        } else {
+            runs.emplace_back(lo, hi);
+        }
+    }
+    if (runs.empty()) {
+        return;
+    }
+
+    if (hasPressure) {
+        WithOpacityLayer(dc, dc.brush->GetColor().a, *clipRect, [&] {
+            for (const auto& [runLo, runHi] : runs) {
+                const size_t first = runLo;
+                const size_t end = std::min(runHi + 1, n);
+                const bool hasTail = (runHi == n);
+                DrawPressureSegments(dc, width, smoothed, pts, pressures, first, end, hasTail);
+            }
+        });
+        return;
+    }
+
+    if (dc.factory == nullptr) {
+        return;
+    }
+    ComPtr<ID2D1PathGeometry> geometry;
+    HRESULT hr = dc.factory->CreatePathGeometry(&geometry);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: DrawFreehandClipped CreatePathGeometry", hr);
+        return;
+    }
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = geometry->Open(&sink);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: DrawFreehandClipped Open", hr);
+        return;
+    }
+    for (const auto& [runLo, runHi] : runs) {
+        const size_t first = runLo;
+        const size_t end = std::min(runHi + 1, n);
+        const bool hasTail = (runHi == n);
+        const D2D1_POINT_2F startPt = (first == 0) ? pts[0] : Mid(pts[first - 1], pts[first]);
+        sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+        for (size_t k = first; k < end; ++k) {
+            if (k == 0) {
+                sink->AddLine(Mid(pts[0], pts[1]));
+            } else if (smoothed) {
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(pts[k], Mid(pts[k], pts[k + 1])));
+            } else {
+                sink->AddLine(pts[k]);
+                sink->AddLine(Mid(pts[k], pts[k + 1]));
+            }
+        }
+        if (hasTail) {
+            sink->AddLine(pts[n]);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+    hr = sink->Close();
+    if (SUCCEEDED(hr)) {
+        dc.target->DrawGeometry(geometry.Get(), dc.brush, width, dc.style);
+    } else {
+        DebugLogHr(L"StrokeEngine: DrawFreehandClipped Close", hr);
+    }
 }
 
 // Arrowhead triangle {tip, left, right} pointing along the unit vector (ux, uy).
@@ -1797,6 +1914,7 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     shiftHeld_ = false;
     altHeld_ = false;
     flushedSegments_ = 0;
+    tentativeValid_ = false;
 
     completedStrokes_.clear();
     undoStack_.clear();
@@ -1926,6 +2044,7 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     shiftHeld_ = false;
     altHeld_ = false;
     flushedSegments_ = 0;
+    tentativeValid_ = false;
 
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
@@ -2175,11 +2294,12 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
     }
 
     // Freehand capture filter for this stroke. The eraser never lags: it must
-    // stay exactly under its cursor ring, so it gets no EMA stabilizer.
-    if (smoothing) {
+    // stay exactly under its cursor ring, so it gets no EMA stabilizer and raw
+    // 1-px spacing.
+    if (smoothing && tool != ToolType::Eraser) {
         const float t = isStylus ? config_.stylusSmoothingStrength : config_.smoothingStrength;
         minPointSpacing_ = (kSmoothSpacingMinDip + (kSmoothSpacingMaxDip - kSmoothSpacingMinDip) * t) * dpiScale_;
-        emaAlpha_ = (t > kEmaMinStrength && tool != ToolType::Eraser) ? 1.0f - kEmaStrengthWeight * t : 1.0f;
+        emaAlpha_ = (t > kEmaMinStrength) ? 1.0f - kEmaStrengthWeight * t : 1.0f;
     } else {
         minPointSpacing_ = kRawPointSpacing;
         emaAlpha_ = 1.0f;
@@ -2190,6 +2310,7 @@ void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure,
     shiftHeld_ = shiftHeld;
     altHeld_ = altHeld;
     flushedSegments_ = 0;
+    tentativeValid_ = false;
     drawing_ = true;
 
     previewValid_ = false;
@@ -2225,7 +2346,16 @@ void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressu
     currentPoint_ = pt;
 
     const ToolType tool = activeStroke_.tool;
+    const bool prevTentativeValid = tentativeValid_;
+    const D2D1_POINT_2F prevTentativePoint = tentativePoint_;
+    const float prevTentativePressure = tentativePressure_;
     const bool appended = IsFreehandTool(tool) && AppendFilteredPoint(pt, pressure);
+    const bool tentativeChanged =
+        !appended &&
+        (tentativeValid_ != prevTentativeValid ||
+         (tentativeValid_ && (tentativePoint_.x != prevTentativePoint.x ||
+                              tentativePoint_.y != prevTentativePoint.y ||
+                              (activeHasPressure_ && tentativePressure_ != prevTentativePressure))));
 
     if (modeChanged || (altChanged && IsShapeTool(tool))) {
         RefreshPreview(false);
@@ -2235,7 +2365,13 @@ void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressu
         }
     } else if (appended) {
         // Highlighter: only the last few points changed. Pen: tail moved.
-        RefreshPreview(tool == ToolType::Highlighter);
+        RefreshPreview(tool == ToolType::Highlighter, prevTentativeValid ? &prevTentativePoint : nullptr);
+    } else if (tentativeChanged) {
+        if (tool == ToolType::Highlighter) {
+            RefreshHighlighterTentative(prevTentativeValid, prevTentativePoint);
+        } else if (tool == ToolType::Pen) {
+            RefreshPreview(false);
+        }
     }
     if (IsShapeTool(tool)) {
         RefreshSnapIndicator();
@@ -2324,6 +2460,7 @@ void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure, b
     shiftHeld_ = false;
     altHeld_ = false;
     flushedSegments_ = 0;
+    tentativeValid_ = false;
 
     completedStrokes_.push_back(std::move(committed));
     HistoryAction action;
@@ -2614,7 +2751,8 @@ DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRe
     return update;
 }
 
-void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext) const
+void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext,
+                                     const D2D1_RECT_F* clipRect) const
 {
     if (canvasContext == nullptr) {
         return;
@@ -2652,14 +2790,45 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
             const std::array<D2D1_POINT_2F, 2> shape{ startPoint_, ResolveActiveShapeEnd() };
             DrawStroke(dc, s, shape);
         } else if (s.tool == ToolType::Highlighter) {
-            // One unified geometry => uniform translucency, no blotchy joins.
-            DrawStroke(dc, s);
+            // Visible runs share one geometry (or opacity layer) => uniform translucency inside the clip.
+            PointSpan pts = s.points;
+            PressureSpan pressures = s.pressures;
+            if (tentativeValid_ && !s.points.empty()) {
+                liveOverlayPts_.assign(s.points.begin(), s.points.end());
+                liveOverlayPts_.push_back(tentativePoint_);
+                pts = liveOverlayPts_;
+                if (!s.pressures.empty() && s.pressures.size() == s.points.size()) {
+                    liveOverlayPressures_.assign(s.pressures.begin(), s.pressures.end());
+                    liveOverlayPressures_.push_back(tentativePressure_);
+                    pressures = liveOverlayPressures_;
+                }
+            }
+            brush->SetColor(s.color);
+            DrawFreehandClipped(dc, s.width, s.smoothed, pts, pressures, clipRect);
         } else if (s.tool == ToolType::Pen && !s.points.empty()) {
-            // Live tail (or initial dot) not yet baked into the ink layer.
+            // Live tail (plus optional provisional tip) not yet baked into the ink layer.
             brush->SetColor(s.color);
             const size_t n = s.points.size() - 1;
             const bool hasP = !s.pressures.empty() && s.pressures.size() == s.points.size();
-            if (n == 0) {
+            if (tentativeValid_) {
+                if (n == 0) {
+                    if (hasP) {
+                        const std::array<D2D1_POINT_2F, 2> spanPts{ s.points[0], tentativePoint_ };
+                        const std::array<float, 2> spanP{ s.pressures[0], tentativePressure_ };
+                        DrawPressureSegments(dc, s.width, false, spanPts, spanP, 0, 1, true);
+                    } else {
+                        DrawRoundLine(dc, s.points[0], tentativePoint_, s.width, dc.style);
+                    }
+                } else {
+                    const std::array<D2D1_POINT_2F, 3> spanPts{ s.points[n - 1], s.points[n], tentativePoint_ };
+                    if (hasP) {
+                        const std::array<float, 3> spanP{ s.pressures[n - 1], s.pressures[n], tentativePressure_ };
+                        DrawPressureSegments(dc, s.width, s.smoothed, spanPts, spanP, 1, 2, true);
+                    } else {
+                        DrawSegments(dc, s.width, s.smoothed, spanPts, 1, 2, true);
+                    }
+                }
+            } else if (n == 0) {
                 DrawDot(dc, s.points[0], hasP ? PressureWidth(s.width, s.pressures[0]) : s.width);
             } else if (hasP) {
                 DrawPressureSegments(dc, s.width, s.smoothed, s.points, s.pressures, n, n, true);
@@ -4370,6 +4539,7 @@ bool StrokeEngine::AppendFilteredPoint(D2D1_POINT_2F pt, float pressure)
             lastPressure_ = (pressure >= 0.0f) ? std::clamp(pressure, 0.0f, 1.0f) : lastPressure_;
             activeStroke_.pressures.push_back(lastPressure_);
         }
+        tentativeValid_ = false;
         return true;
     }
     const D2D1_POINT_2F last = pts.back();
@@ -4381,9 +4551,26 @@ bool StrokeEngine::AppendFilteredPoint(D2D1_POINT_2F pt, float pressure)
         const float clampedP = std::clamp(pressure, 0.0f, 1.0f);
         lastPressure_ = lastPressure_ + kPressureEmaAlpha * (clampedP - lastPressure_);
     }
-    if (Distance(last, next) < minPointSpacing_) {
+    const float dist = Distance(last, next);
+    if (dist < minPointSpacing_) {
+        if (activeStroke_.tool != ToolType::Eraser && dist >= kTentativeMinDelta) {
+            // Compare against the last dirtied provisional tip so sub-threshold
+            // micro-drifts accumulate and eventually dirty, while stationary
+            // stylus jitter below kTentativeMinDelta never wakes rendering.
+            const bool movedEnough = !tentativeValid_ || Distance(tentativePoint_, next) >= kTentativeMinDelta ||
+                                     (activeHasPressure_ &&
+                                      std::fabs(tentativePressure_ - lastPressure_) >= kTentativePressureEpsilon);
+            if (movedEnough) {
+                tentativePoint_ = next;
+                tentativePressure_ = lastPressure_;
+                tentativeValid_ = true;
+            }
+        } else {
+            tentativeValid_ = false;
+        }
         return false; // too close: duplicate from a high-polling-rate mouse or jitter
     }
+    tentativeValid_ = false;
     pts.push_back(next);
     if (activeHasPressure_) {
         activeStroke_.pressures.push_back(lastPressure_);
@@ -4476,6 +4663,7 @@ void StrokeEngine::DiscardActiveStroke()
     shiftHeld_ = false;
     altHeld_ = false;
     flushedSegments_ = 0;
+    tentativeValid_ = false;
     RefreshSnapIndicator();
 }
 
@@ -4509,27 +4697,38 @@ bool StrokeEngine::ComputePreviewBounds(D2D1_RECT_F& bounds) const
         return false;
     }
     if (s.tool == ToolType::Highlighter) {
+        const float pad = StrokePad(EffectiveMaxWidth(s.width, !s.pressures.empty()));
         bounds = StrokeBounds(s.tool, EffectiveMaxWidth(s.width, !s.pressures.empty()), dpiScale_, s.points);
+        if (tentativeValid_) {
+            bounds = UnionRect(bounds, PadPoint(tentativePoint_, pad));
+        }
         return true;
     }
     if (s.tool == ToolType::Pen) {
         const size_t n = s.points.size() - 1;
-        bounds = PointsBounds(s.points, (n == 0) ? 0 : n - 1, n,
-                              StrokePad(EffectiveMaxWidth(s.width, !s.pressures.empty())));
+        const float pad = StrokePad(EffectiveMaxWidth(s.width, !s.pressures.empty()));
+        bounds = PointsBounds(s.points, (n == 0) ? 0 : n - 1, n, pad);
+        if (tentativeValid_) {
+            bounds = UnionRect(bounds, PadPoint(tentativePoint_, pad));
+        }
         return true;
     }
     return false; // Eraser: drawn straight into the ink layer
 }
 
-void StrokeEngine::RefreshPreview(bool incrementalHighlighter)
+void StrokeEngine::RefreshPreview(bool incrementalHighlighter, const D2D1_POINT_2F* previousTentative)
 {
     const auto& pts = activeStroke_.points;
     if (incrementalHighlighter && previewValid_ && pts.size() >= 2) {
-        // Appending P[n] changes the old tail and adds a segment + new tail,
-        // all inside the hull of P[n-2..n].
+        // Appending P[n] changes the old tail (including any prior provisional
+        // tip) and adds a segment + new tail, all inside the hull of P[n-2..n]
+        // plus `previousTentative`.
         const size_t n = pts.size() - 1;
-        const D2D1_RECT_F local = PointsBounds(pts, (n >= 2) ? n - 2 : 0, n,
-                                               StrokePad(EffectiveMaxWidth(activeStroke_.width, activeHasPressure_)));
+        const float pad = StrokePad(EffectiveMaxWidth(activeStroke_.width, activeHasPressure_));
+        D2D1_RECT_F local = PointsBounds(pts, (n >= 2) ? n - 2 : 0, n, pad);
+        if (previousTentative != nullptr) {
+            local = UnionRect(local, PadPoint(*previousTentative, pad));
+        }
         AddDirty(local);
         previewBounds_ = UnionRect(previewBounds_, local);
         return;
@@ -4545,6 +4744,28 @@ void StrokeEngine::RefreshPreview(bool incrementalHighlighter)
     }
     previewBounds_ = next;
     previewValid_ = hasNext;
+}
+
+void StrokeEngine::RefreshHighlighterTentative(bool prevValid, D2D1_POINT_2F prevPt)
+{
+    const auto& pts = activeStroke_.points;
+    if (!previewValid_ || pts.empty()) {
+        RefreshPreview(false);
+        return;
+    }
+    // Only the final segment + provisional tip changed: dirty the hull of
+    // {P[n-1], P[n], old tip, new tip} without invalidating the whole stroke.
+    const size_t n = pts.size() - 1;
+    const float pad = StrokePad(EffectiveMaxWidth(activeStroke_.width, activeHasPressure_));
+    D2D1_RECT_F local = PointsBounds(pts, (n == 0) ? 0 : n - 1, n, pad);
+    if (prevValid) {
+        local = UnionRect(local, PadPoint(prevPt, pad));
+    }
+    if (tentativeValid_) {
+        local = UnionRect(local, PadPoint(tentativePoint_, pad));
+    }
+    AddDirty(local);
+    previewBounds_ = UnionRect(previewBounds_, local);
 }
 
 void StrokeEngine::RefreshEraserRing()

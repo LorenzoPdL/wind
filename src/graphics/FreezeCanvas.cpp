@@ -408,6 +408,9 @@ bool FreezeCanvas::Activate(const MonitorInfo& monitor, CapturedFrame&& frame) {
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/false);
     scaledCursorHandoffPending_ = false;
+    hasMouseMoveBaseline_ = false;
+    mouseMoveBaselineMatched_ = false;
+    lastClipCheckTick_ = 0;
     ReleaseFullscreenResources();
     absolutePointerSeen_ = false;
     swallowedButtonUps_ = 0;
@@ -505,6 +508,9 @@ void FreezeCanvas::Deactivate() {
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/true);
     scaledCursorHandoffPending_ = false;
+    hasMouseMoveBaseline_ = false;
+    mouseMoveBaselineMatched_ = false;
+    lastClipCheckTick_ = 0;
     swallowedButtonUps_ = 0;
     if (hwnd_ && GetCapture() == hwnd_) {
         ReleaseCapture();
@@ -1753,7 +1759,7 @@ bool FreezeCanvas::RenderLayers(const D2D1_RECT_F* clipRect) {
 
     // Live overlay: active highlighter / shape preview / eraser cursor ring.
     if (graphics_ && graphics_->GetD2DFactory()) {
-        strokeEngine_.RenderLiveOverlay(graphics_->GetD2DFactory(), context);
+        strokeEngine_.RenderLiveOverlay(graphics_->GetD2DFactory(), context, clipRect);
     }
 
     if (clipRect) {
@@ -1799,6 +1805,87 @@ void FreezeCanvas::EnsureMouseTracking() {
             trackingMouse_ = true;
         }
     }
+}
+
+void FreezeCanvas::ReplayMouseMoveHistory(POINT screenPt, DWORD msgTime, bool shiftHeld, bool altHeld) {
+    // Recover intermediate mouse samples coalesced by Win32 into a single
+    // WM_MOUSEMOVE between frames (mirroring GetPointerPenInfoHistory for pen).
+    MOUSEMOVEPOINT query{};
+    query.x = screenPt.x & 0xFFFF;
+    query.y = screenPt.y & 0xFFFF;
+    query.time = msgTime;
+
+    std::array<MOUSEMOVEPOINT, 64> history{};
+    int count = GetMouseMovePointsEx(sizeof(MOUSEMOVEPOINT), &query, history.data(),
+                                     static_cast<int>(history.size()), GMMP_USE_DISPLAY_POINTS);
+    if (count <= 0 && msgTime != 0) {
+        // Retry matching on coordinates only if the message timestamp differed
+        // from the ring-buffer timestamp; time bounds below still guard replay.
+        query.time = 0;
+        count = GetMouseMovePointsEx(sizeof(MOUSEMOVEPOINT), &query, history.data(),
+                                     static_cast<int>(history.size()), GMMP_USE_DISPLAY_POINTS);
+    }
+    if (count <= 0) {
+        lastMouseMoveTime_ = msgTime;
+        lastMouseMoveScreenPt_ = screenPt;
+        mouseMoveBaselineMatched_ = false;
+        return;
+    }
+
+    const auto decodePoint = [](const MOUSEMOVEPOINT& mp) noexcept -> POINT {
+        int x = mp.x;
+        int y = mp.y;
+        if (x > 32767) {
+            x -= 65536;
+        }
+        if (y > 32767) {
+            y -= 65536;
+        }
+        return POINT{ x, y };
+    };
+
+    // history[0] is newest (matching screenPt); scan backwards to the last
+    // processed sample or stroke start, stopping before any pre-click hover.
+    // When the previous lookup missed the ring buffer (mouseMoveBaselineMatched_
+    // is false), stop at t <= lastMouseMoveTime_ so earlier points from that
+    // same millisecond are never replayed out of order.
+    int stop = 0;
+    for (int i = 0; i < count; ++i) {
+        const DWORD t = history[static_cast<size_t>(i)].time;
+        const POINT p = decodePoint(history[static_cast<size_t>(i)]);
+        if (static_cast<int32_t>(t - mouseStrokeStartTime_) <= 0) {
+            break;
+        }
+        const int32_t dt = static_cast<int32_t>(t - lastMouseMoveTime_);
+        if (mouseMoveBaselineMatched_ ? (dt < 0) : (dt <= 0)) {
+            break;
+        }
+        if (dt == 0 && p.x == lastMouseMoveScreenPt_.x && p.y == lastMouseMoveScreenPt_.y) {
+            break;
+        }
+        stop = i + 1;
+    }
+
+    // Replay strictly intermediate points (oldest -> newest); caller feeds the
+    // authoritative WM_MOUSEMOVE lParam point immediately afterwards.
+    constexpr DWORD kPenOrTouchMask = 0xFFFFFF00u;
+    constexpr DWORD kPenOrTouchSig = 0xFF515700u;
+    for (int i = stop - 1; i >= 1; --i) {
+        const MOUSEMOVEPOINT& entry = history[static_cast<size_t>(i)];
+        if ((static_cast<DWORD>(entry.dwExtraInfo) & kPenOrTouchMask) == kPenOrTouchSig) {
+            continue;
+        }
+        POINT clientPt = decodePoint(entry);
+        if (ScreenToClient(hwnd_, &clientPt)) {
+            strokeEngine_.AddStrokePoint(
+                D2D1::Point2F(static_cast<float>(clientPt.x), static_cast<float>(clientPt.y)),
+                shiftHeld, -1.0f, altHeld);
+        }
+    }
+
+    lastMouseMoveTime_ = history[0].time;
+    lastMouseMoveScreenPt_ = decodePoint(history[0]);
+    mouseMoveBaselineMatched_ = true;
 }
 
 D2D1_POINT_2F FreezeCanvas::PointerToCanvasPoint(const POINTER_INFO& info) {
@@ -2277,6 +2364,7 @@ bool FreezeCanvas::BeginScaledCursor(D2D1_POINT_2F startPt) {
     // Pin the hidden hardware cursor under the software cursor so it cannot
     // drift on its own; HandleRawInput moves the pin along with every delta.
     clipRect_ = RECT{};
+    lastClipCheckTick_ = 0;
     PinHiddenCursor();
     UpdateEraserCursorAndOverlay();
     RequestCursorRefresh();
@@ -2309,6 +2397,7 @@ void FreezeCanvas::EndScaledCursor(bool warpCursor) {
 
     ClipCursor(nullptr); // always: a stuck clip would trap the user's mouse
     clipRect_ = RECT{};
+    lastClipCheckTick_ = 0;
     strokeEngine_.SetVirtualCursor(virtualPos_, false);
 
     if (warpCursor && hwnd_) {
@@ -2415,10 +2504,15 @@ void FreezeCanvas::HandleRawInput(HRAWINPUT input) {
     absolutePointerSeen_ = false;
 
     // Windows drops the clip on desktop switches (UAC, Ctrl+Alt+Del) or when
-    // another app clips; re-pin so the hidden cursor never wanders off.
-    RECT currentClip{};
-    if (GetClipCursor(&currentClip) && !EqualRect(&currentClip, &clipRect_)) {
-        clipRect_ = RECT{}; // PinHiddenCursor() below re-applies it
+    // another app clips; re-pin periodically without paying a win32k syscall
+    // on every 1-8 kHz raw mouse packet.
+    const ULONGLONG nowTick = GetTickCount64();
+    if (nowTick - lastClipCheckTick_ >= 50u) {
+        lastClipCheckTick_ = nowTick;
+        RECT currentClip{};
+        if (GetClipCursor(&currentClip) && !EqualRect(&currentClip, &clipRect_)) {
+            clipRect_ = RECT{}; // PinHiddenCursor() below re-applies it
+        }
     }
 
     const RECT& bounds = activeMonitor_.bounds;
@@ -2829,6 +2923,7 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         }
         if (active_) {
+            const DWORD downTime = static_cast<DWORD>(GetMessageTime());
             if (const PointerDownCallback onLeftDown = onLeftDown_) {
                 onLeftDown();
             }
@@ -2849,16 +2944,42 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 // Scaled hover (or a stale drag from a lost button-up): the
                 // click lands at the software cursor (the hidden OS cursor is
                 // pinned under it), so the stroke starts there with zero jump.
+                hasMouseMoveBaseline_ = false;
+                mouseMoveBaselineMatched_ = false;
                 lastPointerPos_ = virtualPos_;
                 strokeEngine_.BeginStroke(virtualPos_, shiftHeld, -1.0f, altHeld);
             } else {
-                lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
-                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+                const int clientX = GET_X_LPARAM(lParam);
+                const int clientY = GET_Y_LPARAM(lParam);
+                lastPointerPos_ = D2D1::Point2F(static_cast<float>(clientX), static_cast<float>(clientY));
                 strokeEngine_.BeginStroke(lastPointerPos_, shiftHeld, -1.0f, altHeld);
+                const ToolType activeTool = strokeEngine_.GetState().tool;
+                const bool wantsHistory =
+                    activeTool == ToolType::Pen || activeTool == ToolType::Highlighter ||
+                    (activeTool == ToolType::Eraser && !config_.eraserWholeStroke) ||
+                    (activeTool == ToolType::Lasso && strokeEngine_.IsSelecting() &&
+                     !strokeEngine_.IsDraggingSelection() && !strokeEngine_.IsScalingSelection());
                 // 1.00x, pen/touch, or "Always" hook mode keeps the native cursor
                 // and WM_MOUSEMOVE (speedHook_ already scales OS motion).
                 if (IsScaledSensitivity() && !penOrTouch && !speedHook_.IsRunning()) {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                     BeginScaledCursor(lastPointerPos_);
+                } else if (wantsHistory && !penOrTouch && !speedHook_.IsRunning() && !InSendMessage()) {
+                    POINT screenPt{ clientX, clientY };
+                    if (ClientToScreen(hwnd_, &screenPt)) {
+                        mouseStrokeStartTime_ = downTime;
+                        lastMouseMoveTime_ = downTime;
+                        lastMouseMoveScreenPt_ = screenPt;
+                        hasMouseMoveBaseline_ = true;
+                        mouseMoveBaselineMatched_ = false;
+                    } else {
+                        hasMouseMoveBaseline_ = false;
+                        mouseMoveBaselineMatched_ = false;
+                    }
+                } else {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                 }
             }
             EnforceCanvasCursor();
@@ -2910,10 +3031,17 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (active_) {
             if (strokeEngine_.IsDrawing()) {
-                lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
-                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+                const int clientX = GET_X_LPARAM(lParam);
+                const int clientY = GET_Y_LPARAM(lParam);
                 const bool shiftHeld = (wParam & MK_SHIFT) != 0;
                 const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (hasMouseMoveBaseline_ && !shiftHeld && !speedHook_.IsRunning() && !InSendMessage()) {
+                    POINT screenPt{ clientX, clientY };
+                    if (ClientToScreen(hwnd_, &screenPt)) {
+                        ReplayMouseMoveHistory(screenPt, static_cast<DWORD>(GetMessageTime()), shiftHeld, altHeld);
+                    }
+                }
+                lastPointerPos_ = D2D1::Point2F(static_cast<float>(clientX), static_cast<float>(clientY));
                 strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld, -1.0f, altHeld);
                 if (GetCapture() == hwnd_) {
                     EnforceCanvasCursor();
@@ -2948,6 +3076,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         // Commit the stroke BEFORE ReleaseCapture(), because ReleaseCapture()
         // synchronously dispatches WM_CAPTURECHANGED (which cancels active strokes).
         const bool wasDrawing = active_ && strokeEngine_.IsDrawing();
+        hasMouseMoveBaseline_ = false;
+        mouseMoveBaselineMatched_ = false;
         if (wasDrawing) {
             // With the scaled cursor lParam is the pinned, rounded pixel;
             // the stroke really ends at the sub-pixel software cursor.
@@ -2998,6 +3128,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetCapture() == hwnd_) {
                     ReleaseCapture(); // triggers WM_CAPTURECHANGED -> CancelActiveStroke
                 } else {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                     strokeEngine_.CancelActiveStroke();
                     NotifyStateChanged();
                     if (strokeEngine_.GetState().tool == ToolType::Lasso) {
@@ -3089,6 +3221,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CAPTURECHANGED: {
         const bool drawing = active_ && strokeEngine_.IsDrawing();
+        hasMouseMoveBaseline_ = false;
+        mouseMoveBaselineMatched_ = false;
         // A stroke lost its capture: always unclip. Plain scaled hover holds no
         // capture, so it survives our own ReleaseCapture() in WM_LBUTTONUP.
         if (drawing || !active_ || !IsScaledHoverEnabled()) {

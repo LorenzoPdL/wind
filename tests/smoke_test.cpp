@@ -984,6 +984,129 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         engine.ClearDeviceResources();
     }
 
+    Section("StrokeEngine smoothed freehand: provisional tip advances every move");
+    {
+        constexpr UINT kW = 800;
+        constexpr UINT kH = 600;
+        constexpr float kDpi = 1.5f;
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, kDpi);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.smoothingEnabled = true;
+        cfg.smoothingStrength = 0.50f;
+        cfg.stylusSmoothingEnabled = true;
+        cfg.stylusSmoothingStrength = 0.50f;
+        cfg.penPressureEnabled = true;
+        engine.SetConfig(cfg);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(kW, kH);
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+        const auto flush = [&] { return engine.FlushToInkTarget(factory, inkRt.Get()); };
+        const auto contains = [](const RECT& r, float x, float y) {
+            return static_cast<float>(r.left) <= x && x < static_cast<float>(r.right) &&
+                   static_cast<float>(r.top) <= y && y < static_cast<float>(r.bottom);
+        };
+
+        // 1. Mouse Pen with 1 px moves below the ~4.28 px spacing threshold:
+        //    every distinct move must queue a dirty-rect render while keeping
+        //    recorded points filtered at the original spacing.
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        CHECK(flush().needsRender);
+        int mouseFrozen = 0;
+        for (int i = 1; i <= 24; ++i) {
+            const float x = 100.0f + static_cast<float>(i);
+            const float y = 100.0f + 0.5f * static_cast<float>(i);
+            engine.AddStrokePoint(D2D1::Point2F(x, y), false);
+            mouseFrozen += engine.HasPendingUpdate() ? 0 : 1;
+            const wind::DirtyUpdate u = flush();
+            CHECK(u.needsRender && !u.fullRedraw);
+        }
+        CHECK(mouseFrozen == 0);
+        // Repeating the exact same sample must remain idle (0 redundant presents).
+        engine.AddStrokePoint(D2D1::Point2F(124.0f, 112.0f), false);
+        CHECK(!engine.HasPendingUpdate());
+        // Sub-threshold micro-drifts must accumulate against the last dirtied
+        // tip rather than silently drifting without dirtying.
+        int microUpdates = 0;
+        for (int i = 1; i <= 15; ++i) {
+            engine.AddStrokePoint(D2D1::Point2F(124.0f + 0.04f * static_cast<float>(i), 112.0f), false);
+            if (engine.HasPendingUpdate()) {
+                ++microUpdates;
+                CHECK(flush().needsRender);
+            }
+        }
+        CHECK(microUpdates > 0);
+        engine.EndStroke(D2D1::Point2F(124.6f, 112.0f), false);
+        CHECK(flush().needsRender);
+        REQUIRE(engine.GetCompletedStrokes().size() == 1);
+        // 24 px travel along (1, 0.5) is ~26.8 px; at 4.275 px spacing the
+        // spacing filter keeps far fewer than 25 raw points.
+        CHECK(engine.GetCompletedStrokes()[0].points.size() < 12);
+
+        // 2. Stylus Pen with stylus smoothing + 0.4 px sub-pixel moves + pressure.
+        engine.BeginStroke(D2D1::Point2F(200.0f, 200.0f), false, 0.4f, false, /*isStylus=*/true);
+        CHECK(flush().needsRender);
+        int stylusFrozen = 0;
+        for (int i = 1; i <= 20; ++i) {
+            const float x = 200.0f + 0.4f * static_cast<float>(i);
+            const float y = 200.0f + 0.2f * static_cast<float>(i);
+            engine.AddStrokePoint(D2D1::Point2F(x, y), false, 0.4f + 0.02f * static_cast<float>(i));
+            stylusFrozen += engine.HasPendingUpdate() ? 0 : 1;
+            const wind::DirtyUpdate u = flush();
+            CHECK(u.needsRender && !u.fullRedraw);
+        }
+        CHECK(stylusFrozen == 0);
+        engine.EndStroke(D2D1::Point2F(208.0f, 204.0f), false, 0.8f);
+        CHECK(flush().needsRender);
+
+        // 3. Smoothed Highlighter with 1 px moves + reversal: every move must
+        //    update locally without dirtying the entire stroke.
+        engine.SetTool(wind::ToolType::Highlighter);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 320.0f), false);
+        CHECK(flush().needsRender);
+        for (int i = 1; i <= 20; ++i) {
+            engine.AddStrokePoint(D2D1::Point2F(100.0f + 15.0f * static_cast<float>(i), 320.0f), false);
+            CHECK(flush().needsRender);
+        }
+        int hlFrozen = 0;
+        for (int i = 1; i <= 12; ++i) {
+            const float x = 400.0f + static_cast<float>(i);
+            engine.AddStrokePoint(D2D1::Point2F(x, 320.0f), false);
+            hlFrozen += engine.HasPendingUpdate() ? 0 : 1;
+            const wind::DirtyUpdate u = flush();
+            CHECK(u.needsRender && !u.fullRedraw);
+            CHECK(contains(u.dirtyRect, x - 2.0f, 320.0f));
+            // Must stay local near x ~ 400 rather than invalidating x = 100.
+            CHECK(u.dirtyRect.left > 250);
+        }
+        // Reversal back past the last recorded point also updates locally.
+        engine.AddStrokePoint(D2D1::Point2F(396.0f, 320.0f), false);
+        CHECK(engine.HasPendingUpdate());
+        CHECK(flush().needsRender);
+        CHECK(hlFrozen == 0);
+        engine.EndStroke(D2D1::Point2F(396.0f, 320.0f), false);
+        CHECK(flush().needsRender);
+
+        // 4. Pixel Eraser with smoothing enabled still uses 1 px raw spacing.
+        engine.SetTool(wind::ToolType::Eraser);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false);
+        flush();
+        for (int i = 1; i <= 5; ++i) {
+            engine.AddStrokePoint(D2D1::Point2F(100.0f + 1.5f * static_cast<float>(i), 100.0f), false);
+            CHECK(engine.HasPendingUpdate());
+            CHECK(flush().needsRender);
+        }
+        engine.EndStroke(D2D1::Point2F(107.5f, 100.0f), false);
+        flush();
+        engine.ClearDeviceResources();
+    }
+
     Section("StrokeEngine Lasso: per-stroke aura, live pre-select aura, and dashed box");
     {
         constexpr UINT kW = 400;

@@ -309,6 +309,9 @@ PixelDiff Compare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
 bool ComposeFrame(ID2D1Factory1* factory, wind::StrokeEngine& engine, InkSurface& ink, InkSurface& frame,
                   const wind::DirtyUpdate& update, const D2D1_COLOR_F& backdrop)
 {
+    if (!update.needsRender) {
+        return true;
+    }
     wind::ComPtr<ID2D1DeviceContext> context;
     REQUIRE(SUCCEEDED(frame.target->QueryInterface(IID_PPV_ARGS(&context))));
     wind::ComPtr<ID2D1Bitmap> inkBitmap;
@@ -320,15 +323,16 @@ bool ComposeFrame(ID2D1Factory1* factory, wind::StrokeEngine& engine, InkSurface
     context->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
     context->SetTransform(D2D1::Matrix3x2F::Identity());
     context->BeginDraw();
+    D2D1_RECT_F clipRect{};
     if (clipped) {
         const RECT& r = update.dirtyRect;
-        context->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
-                                                 static_cast<float>(r.right), static_cast<float>(r.bottom)),
-                                     D2D1_ANTIALIAS_MODE_ALIASED);
+        clipRect = D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                               static_cast<float>(r.right), static_cast<float>(r.bottom));
+        context->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
     }
     context->Clear(backdrop);
     context->DrawBitmap(inkBitmap.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
-    engine.RenderLiveOverlay(factory, context.Get());
+    engine.RenderLiveOverlay(factory, context.Get(), clipped ? &clipRect : nullptr);
     if (clipped) {
         context->PopAxisAlignedClip();
     }
@@ -1573,6 +1577,170 @@ bool CheckDragOverlayParity(wind::GraphicsDevice& graphics, Rng& rng, int round,
     return CHECK(ok);
 }
 
+bool BenchmarkFreehandAndHighlighter(wind::GraphicsDevice& graphics)
+{
+    constexpr UINT kW = 1920;
+    constexpr UINT kH = 1080;
+    constexpr float kDpi = 1.5f;
+    InkSurface ink;
+    InkSurface frame;
+    InkSurface fullFrameRef;
+    REQUIRE(CreateInkSurface(graphics, kW, kH, ink));
+    REQUIRE(CreateInkSurface(graphics, kW, kH, frame));
+    REQUIRE(CreateInkSurface(graphics, kW, kH, fullFrameRef));
+    ID2D1Factory1* factory = graphics.GetD2DFactory();
+    const D2D1_COLOR_F backdrop = D2D1::ColorF(0.2f, 0.25f, 0.3f, 1.0f);
+    const wind::DirtyUpdate fullUpdate{ true, true, {} };
+
+    // 1. Smoothed Pen & Highlighter with 1-px mouse steps must never freeze a frame.
+    std::vector<D2D1_POINT_2F> slowCurve;
+    slowCurve.reserve(120);
+    for (int i = 0; i < 120; ++i) {
+        const float t = static_cast<float>(i);
+        slowCurve.push_back(D2D1::Point2F(200.0f + t, 300.0f + 18.0f * std::sin(t * 0.08f)));
+    }
+    for (wind::ToolType tool : { wind::ToolType::Pen, wind::ToolType::Highlighter }) {
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, kDpi);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.smoothingEnabled = true;
+        cfg.smoothingStrength = 0.50f;
+        engine.SetConfig(cfg);
+        engine.SetTool(tool);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, fullUpdate, backdrop));
+        const FrameStats st = DriveFrames(factory, engine, ink, frame, slowCurve, 1, false, 0.0f);
+        CHECK(st.frozen == 0);
+        // Incremental clipped frame with provisional tip must match an unclipped full frame.
+        REQUIRE(ComposeFrame(factory, engine, ink, fullFrameRef, fullUpdate, backdrop));
+        std::vector<uint8_t> incPx;
+        std::vector<uint8_t> refPx;
+        REQUIRE(ReadPixels(frame, kW, kH, incPx));
+        REQUIRE(ReadPixels(fullFrameRef, kW, kH, refPx));
+        int maxDelta = 0;
+        for (size_t i = 0; i < incPx.size(); ++i) {
+            maxDelta = std::max(maxDelta, std::abs(static_cast<int>(incPx[i]) - static_cast<int>(refPx[i])));
+        }
+        CHECK(maxDelta <= 2);
+        engine.EndStroke(slowCurve.back(), false);
+        engine.FlushToInkTarget(factory, ink.target.Get());
+        engine.ClearDeviceResources();
+    }
+
+    // 2. 5000-point live Highlighter: clipped local geometry stays fast and matches unclipped.
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, 1.0f);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.smoothingEnabled = false;
+        engine.SetConfig(cfg);
+        engine.SetTool(wind::ToolType::Highlighter);
+        const auto ptAt = [](int i) {
+            const float t = static_cast<float>(i) * 0.015f;
+            return D2D1::Point2F(960.0f + (180.0f + 0.12f * static_cast<float>(i)) * std::cos(t),
+                                 540.0f + (120.0f + 0.07f * static_cast<float>(i)) * std::sin(t));
+        };
+        engine.BeginStroke(ptAt(0), false);
+        for (int i = 1; i < 4950; ++i) {
+            engine.AddStrokePoint(ptAt(i), false);
+        }
+        (void)engine.FlushToInkTarget(factory, ink.target.Get());
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, fullUpdate, backdrop));
+        FrameStats hlStats;
+        for (int i = 4950; i < 5000; ++i) {
+            engine.AddStrokePoint(ptAt(i), false);
+            const auto t0 = std::chrono::steady_clock::now();
+            const wind::DirtyUpdate u = engine.FlushToInkTarget(factory, ink.target.Get());
+            REQUIRE(ComposeFrame(factory, engine, ink, frame, u, backdrop));
+            hlStats.Add(MillisSince(t0));
+        }
+        std::printf("         5000-pt Highlighter: %d frames, avg %.2f ms, worst %.2f ms\n",
+                    hlStats.frames, hlStats.Average(), hlStats.worstMs);
+        CHECK(hlStats.Average() < 4.0);
+        // Verify pixel parity between clipped local draw and full unclipped draw on the 5000-pt stroke.
+        REQUIRE(ComposeFrame(factory, engine, ink, fullFrameRef, fullUpdate, backdrop));
+        std::vector<uint8_t> incPx;
+        std::vector<uint8_t> refPx;
+        REQUIRE(ReadPixels(frame, kW, kH, incPx));
+        REQUIRE(ReadPixels(fullFrameRef, kW, kH, refPx));
+        const PixelDiff hlDiff = Compare(incPx, refPx);
+        std::printf("         5000-pt Highlighter clipped parity: %zu px > 2, max delta %d\n",
+                    hlDiff.anyDiffs, hlDiff.maxDelta);
+        CHECK(hlDiff.maxDelta <= 12 && hlDiff.anyDiffs <= 16);
+        engine.ClearDeviceResources();
+    }
+
+    // 3. Smoothed, pressure-enabled, self-overlapping figure-8 Highlighter:
+    //    exercises multiple disjoint clipped runs + opacity layer + provisional tip.
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(kW, kH, kDpi);
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.smoothingEnabled = true;
+        cfg.smoothingStrength = 0.50f;
+        cfg.stylusSmoothingEnabled = true;
+        cfg.stylusSmoothingStrength = 0.50f;
+        cfg.penPressureEnabled = true;
+        engine.SetConfig(cfg);
+        engine.SetTool(wind::ToolType::Highlighter);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, fullUpdate, backdrop));
+
+        const auto fig8 = [](int i) {
+            const float t = static_cast<float>(i) * 0.04f;
+            return D2D1::Point2F(600.0f + 160.0f * std::sin(t), 420.0f + 95.0f * std::sin(2.0f * t));
+        };
+        engine.BeginStroke(fig8(0), false, 0.35f, false, /*isStylus=*/true);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        for (int i = 1; i <= 260; ++i) {
+            const float p = 0.3f + 0.6f * std::fabs(std::sin(static_cast<float>(i) * 0.07f));
+            engine.AddStrokePoint(fig8(i), false, p);
+            const wind::DirtyUpdate u = engine.FlushToInkTarget(factory, ink.target.Get());
+            REQUIRE(ComposeFrame(factory, engine, ink, frame, u, backdrop));
+        }
+        // Add a sub-spacing step so a live provisional tip is active during parity check.
+        const D2D1_POINT_2F tailTip = D2D1::Point2F(fig8(260).x + 1.5f, fig8(260).y + 0.8f);
+        engine.AddStrokePoint(tailTip, false, 0.72f);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        REQUIRE(ComposeFrame(factory, engine, ink, fullFrameRef, fullUpdate, backdrop));
+        std::vector<uint8_t> incPx;
+        std::vector<uint8_t> refPx;
+        REQUIRE(ReadPixels(frame, kW, kH, incPx));
+        REQUIRE(ReadPixels(fullFrameRef, kW, kH, refPx));
+        const PixelDiff figDiff = Compare(incPx, refPx);
+        std::printf("         Figure-8 pressure Highlighter parity: %zu px > 2, max delta %d\n",
+                    figDiff.anyDiffs, figDiff.maxDelta);
+        CHECK(figDiff.maxDelta <= 24 && figDiff.anyDiffs <= 32);
+
+        // Toggle Shift on -> off while a provisional tip exists, then EndStroke and verify clean commit.
+        engine.AddStrokePoint(D2D1::Point2F(tailTip.x + 25.0f, tailTip.y + 10.0f), true, 0.75f);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        engine.AddStrokePoint(D2D1::Point2F(tailTip.x + 26.0f, tailTip.y + 10.5f), false, 0.75f);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        engine.EndStroke(D2D1::Point2F(tailTip.x + 26.0f, tailTip.y + 10.5f), false, 0.75f);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        REQUIRE(ComposeFrame(factory, engine, ink, fullFrameRef, fullUpdate, backdrop));
+        REQUIRE(ReadPixels(frame, kW, kH, incPx));
+        REQUIRE(ReadPixels(fullFrameRef, kW, kH, refPx));
+        const PixelDiff endDiff = Compare(incPx, refPx);
+        CHECK(endDiff.maxDelta <= 24 && endDiff.anyDiffs <= 32);
+
+        // Cancel a Pen stroke with an active provisional tip: no ghost must remain.
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(150.0f, 150.0f), false);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        engine.AddStrokePoint(D2D1::Point2F(152.0f, 151.0f), false);
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        engine.CancelActiveStroke();
+        REQUIRE(ComposeFrame(factory, engine, ink, frame, engine.FlushToInkTarget(factory, ink.target.Get()), backdrop));
+        REQUIRE(ComposeFrame(factory, engine, ink, fullFrameRef, fullUpdate, backdrop));
+        REQUIRE(ReadPixels(frame, kW, kH, incPx));
+        REQUIRE(ReadPixels(fullFrameRef, kW, kH, refPx));
+        const PixelDiff cancelDiff = Compare(incPx, refPx);
+        CHECK(cancelDiff.maxDelta <= 2 && cancelDiff.anyDiffs == 0);
+        engine.ClearDeviceResources();
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1653,6 +1821,11 @@ int main(int argc, char** argv)
         std::printf("[ RUN  ] Lasso loop / group drag frame cost\n");
         std::fflush(stdout);
         ok = BenchmarkLassoAndDrag(graphics, rng);
+    }
+    if (ok) {
+        std::printf("[ RUN  ] Smoothed freehand provisional tip & 5000-pt Highlighter\n");
+        std::fflush(stdout);
+        ok = BenchmarkFreehandAndHighlighter(graphics);
     }
     graphics.Shutdown();
 

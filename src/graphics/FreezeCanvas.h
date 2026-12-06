@@ -208,6 +208,7 @@ private:
     void InvokeDismiss();
     void NotifyStateChanged();
     void EnsureMouseTracking();
+    void ReplayMouseMoveHistory(POINT screenPt, DWORD msgTime, bool shiftHeld, bool altHeld);
 
     // Native Windows Ink (WM_POINTER*) pen support: sub-pixel HiMetric coords,
     // coalesced history, 1024-level pressure, flip-to-erase, barrel button, and
@@ -262,6 +263,11 @@ private:
     bool trackingMouse_ = false;
     bool latencyTokenHeld_ = false;
     D2D1_POINT_2F lastPointerPos_{};
+    DWORD mouseStrokeStartTime_ = 0;
+    DWORD lastMouseMoveTime_ = 0;
+    POINT lastMouseMoveScreenPt_{};
+    bool hasMouseMoveBaseline_ = false;
+    bool mouseMoveBaselineMatched_ = false;
 
     // Scaled-sensitivity cursor state: dedicated worker-thread WH_MOUSE_LL for
     // "Always" mode, and raw-input software cursor fallback / "While Drawing".
@@ -272,6 +278,7 @@ private:
     D2D1_POINT_2F virtualPos_{}; // canvas physical pixels, sub-pixel precise
     float winSpeedScale_ = 1.0f; // Windows pointer-speed multiplier latched on engage
     RECT clipRect_{};            // 1x1 screen rect under virtualPos_ the hidden OS cursor is clipped to
+    ULONGLONG lastClipCheckTick_ = 0;
     // An absolute pointer (tablet, RDP, VM) was seen: no scaled hover until a
     // relative mouse delta arrives again, so engage / exit never thrashes.
     bool absolutePointerSeen_ = false;
