@@ -198,13 +198,20 @@ private:
     void FinishClickSelect(D2D1_POINT_2F pt, bool shiftHeld, bool insideSelection);
     bool DragEngaged() const noexcept;
     D2D1_POINT_2F DragOffset() const noexcept;
+    bool ShowsDraggedGroup() const noexcept;
+    bool ShowsLassoLoop() const noexcept;
+    bool ExtendLasso(D2D1_POINT_2F pt, D2D1_RECT_F& changed);
     int HitTopmostStroke(D2D1_POINT_2F pt) const;
     bool IsSelected(size_t index) const noexcept;
     void SetSelection(std::vector<size_t> indices);
     void SetSelectionHidden(bool hidden);
     D2D1_RECT_F SelectionBox() const noexcept;
-    bool ComputeSelectionOverlayBounds(D2D1_RECT_F& bounds) const;
-    void RefreshSelectionOverlay();
+    bool ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const;
+    float LassoOverlayPad() const noexcept;
+    bool HasSelectionOverlay() const noexcept;
+    void RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange = nullptr);
+    void EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory);
+    void ReleaseDragGroupCache() noexcept;
     void DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush,
                               ID2D1StrokeStyle* roundStyle) const;
     std::vector<Stroke> CopySelectedStrokes() const;
@@ -284,8 +291,11 @@ private:
     std::vector<size_t> selectedIndices_;
     D2D1_RECT_F selectionBounds_{}; // union of the selected strokes' cached bounds
     SelectionDrag selectionDrag_ = SelectionDrag::None;
+    // The loop's last vertex is always the exact pointer position; earlier
+    // vertices are kept only where the path bends (see ExtendLasso()).
     std::vector<D2D1_POINT_2F> lassoPoints_;
-    D2D1_RECT_F lassoBounds_{};     // unpadded bounds of lassoPoints_
+    std::vector<D2D1_POINT_2F> lassoRun_; // raw samples since the last fixed vertex
+    D2D1_RECT_F lassoBounds_{};     // unpadded bounds of every lasso sample so far
     D2D1_POINT_2F dragStart_{};
     D2D1_POINT_2F dragCurrent_{};
     float dragTravel_ = 0.0f;       // farthest distance from dragStart_ so far
@@ -294,8 +304,18 @@ private:
     // During a move drag the selected strokes are left out of the ink layer
     // and drawn translated in the live overlay, so dragging never replays ink.
     bool selectionHidden_ = false;
-    D2D1_RECT_F selectionOverlayBounds_{}; // what the overlay currently shows for the selection
-    bool selectionOverlayValid_ = false;
+    // What the overlay currently shows, tracked per part so each change
+    // dirties only the pixels it can touch.
+    D2D1_RECT_F boxOverlayBounds_{};   // selection box, plus the dragged group inside it
+    bool boxOverlayValid_ = false;
+    bool groupOverlayShown_ = false;
+    D2D1_RECT_F lassoOverlayBounds_{};
+    bool lassoOverlayValid_ = false;
+    // A move / clone drag blits the group from this bitmap, rendered once when
+    // the drag engages, instead of re-tessellating every stroke every frame.
+    ComPtr<ID2D1Bitmap> dragGroupBitmap_;
+    D2D1_RECT_F dragGroupRect_{};       // whole-pixel canvas area the bitmap covers at zero offset
+    bool dragGroupCacheTried_ = false;  // once per drag; without a bitmap the strokes are drawn directly
     std::vector<Stroke> clipboardStrokes_;
     int pasteSerial_ = 0; // consecutive pastes without a target point
 

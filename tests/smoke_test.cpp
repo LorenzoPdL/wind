@@ -678,6 +678,78 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         canvas.SetTool(wind::ToolType::Pen);
     }
 
+    // Regression: a lasso move inside the bounds of the loop drawn so far
+    // (the second half of every loop) queued no dirty rect, so the canvas froze
+    // until the pointer left those bounds or the button was released.
+    Section("FreezeCanvas Lasso: inward loop moves present every frame (no freeze)");
+    {
+        canvas.SetTool(wind::ToolType::Lasso);
+        canvas.FlushPendingRender(false);
+        const auto move = [hwnd](POINT p) { SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y)); };
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(300, 300));
+        for (const POINT p : { POINT{ 520, 300 }, POINT{ 520, 520 }, POINT{ 300, 520 } }) {
+            move(p);
+            canvas.FlushPendingRender(false);
+        }
+        int frozen = 0;
+        for (const POINT p : { POINT{ 310, 505 }, POINT{ 330, 480 }, POINT{ 360, 450 }, POINT{ 400, 410 },
+                               POINT{ 430, 380 }, POINT{ 470, 340 }, POINT{ 500, 320 } }) {
+            move(p);
+            const uint64_t before = canvas.GetPresentCount();
+            const bool queued = canvas.HasPendingRender();
+            CHECK(canvas.FlushPendingRender(false));
+            frozen += (queued && canvas.GetPresentCount() == before + 1) ? 0 : 1;
+        }
+        CHECK(frozen == 0);
+        move(POINT{ 500, 320 }); // a repeated sample changes nothing
+        CHECK(!canvas.HasPendingRender());
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(500, 320));
+        canvas.FlushPendingRender(false);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(100);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+    }
+
+    Section("FreezeCanvas Lasso: multi-stroke move drag presents every frame, idle when still");
+    {
+        canvas.SetTool(wind::ToolType::Pen);
+        for (int i = 0; i < 6; ++i) {
+            const int x = 200 + i * 40;
+            MouseDrag(hwnd, { { x, 200 }, { x + 20, 260 }, { x + 35, 215 }, { x + 50, 280 } });
+        }
+        canvas.SetTool(wind::ToolType::Lasso);
+        CHECK(canvas.SelectAllStrokes());
+        canvas.FlushPendingRender(false);
+        const size_t strokes = canvas.GetStrokeCount();
+        CHECK(strokes == 6);
+
+        const POINT start{ 320, 240 };
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(start.x, start.y));
+        int frozen = 0;
+        POINT p = start;
+        for (int k = 1; k <= 12; ++k) {
+            p = POINT{ start.x + 20 * k, start.y + 9 * k };
+            SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+            const uint64_t before = canvas.GetPresentCount();
+            const bool queued = canvas.HasPendingRender();
+            CHECK(canvas.FlushPendingRender(false));
+            frozen += (queued && canvas.GetPresentCount() == before + 1) ? 0 : 1;
+        }
+        CHECK(frozen == 0);
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+        CHECK(!canvas.HasPendingRender()); // holding still: zero redraws mid-drag
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+        CHECK(canvas.FlushPendingRender(false));
+        CHECK(canvas.GetStrokeCount() == strokes);
+        CHECK(canvas.GetToolState().selectedCount == strokes);
+        const uint64_t presentsBeforeIdle = canvas.GetPresentCount();
+        PumpMessagesFor(100);
+        CHECK(canvas.GetPresentCount() == presentsBeforeIdle);
+        CHECK(canvas.Undo());
+        CHECK(canvas.ClearAll());
+        canvas.SetTool(wind::ToolType::Pen);
+    }
+
     // Direct StrokeEngine Windows Ink variable-width pressure test (Pen +
     // Highlighter + Replay + Undo/Redo + Whole-Stroke Erase).
     Section("StrokeEngine Windows Ink pressure rendering");
@@ -809,6 +881,101 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
         CHECK(engine.NudgeSelection(10.0f, 0.0f));
         CHECK(engine.Undo(factory, inkRt.Get()));
         CHECK(engine.GetStrokeCount() == 2);
+        engine.ClearDeviceResources();
+    }
+
+    Section("StrokeEngine Lasso: live loop tip + clone drag present every move, idle when still");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(monitor.Width(), monitor.Height(), monitor.ScaleX());
+        wind::AppConfig cfg = wind::AppConfig::Default();
+        cfg.penPressureEnabled = true;
+        engine.SetConfig(cfg);
+        const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT>(monitor.Width()), static_cast<UINT>(monitor.Height()));
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+        ID2D1Factory1* factory = graphics.GetD2DFactory();
+        const auto flush = [&] { return engine.FlushToInkTarget(factory, inkRt.Get()); };
+        const auto contains = [](const RECT& r, D2D1_POINT_2F p) {
+            return static_cast<float>(r.left) <= p.x && p.x < static_cast<float>(r.right) &&
+                   static_cast<float>(r.top) <= p.y && p.y < static_cast<float>(r.bottom);
+        };
+
+        engine.SetTool(wind::ToolType::Pen);
+        for (int i = 0; i < 5; ++i) {
+            const float x = 250.0f + 40.0f * static_cast<float>(i);
+            engine.BeginStroke(D2D1::Point2F(x, 300.0f), false, 0.3f);
+            engine.AddStrokePoint(D2D1::Point2F(x + 15.0f, 340.0f), false, 0.8f);
+            engine.AddStrokePoint(D2D1::Point2F(x + 5.0f, 380.0f), false, 0.5f);
+            engine.EndStroke(D2D1::Point2F(x + 20.0f, 420.0f), false, 0.4f);
+        }
+        engine.SetTool(wind::ToolType::Lasso);
+        flush();
+
+        engine.BeginStroke(D2D1::Point2F(200.0f, 250.0f), false);
+        for (const D2D1_POINT_2F p : { D2D1::Point2F(560.0f, 250.0f), D2D1::Point2F(560.0f, 480.0f),
+                                       D2D1::Point2F(200.0f, 480.0f) }) {
+            engine.AddStrokePoint(p, false);
+            flush();
+        }
+        // Inward moves, including sub-pixel ones: the loop tip must follow each.
+        for (const D2D1_POINT_2F p : { D2D1::Point2F(215.0f, 465.0f), D2D1::Point2F(260.0f, 420.0f),
+                                       D2D1::Point2F(260.5f, 420.25f), D2D1::Point2F(330.0f, 360.0f),
+                                       D2D1::Point2F(330.4f, 360.0f), D2D1::Point2F(450.0f, 290.0f) }) {
+            CHECK(!engine.HasPendingUpdate());
+            engine.AddStrokePoint(p, false);
+            CHECK(engine.HasPendingUpdate());
+            const wind::DirtyUpdate u = flush();
+            CHECK(u.needsRender && !u.fullRedraw);
+            CHECK(contains(u.dirtyRect, p));
+        }
+        engine.AddStrokePoint(D2D1::Point2F(450.0f, 290.0f), false);
+        CHECK(!engine.HasPendingUpdate());
+        engine.EndStroke(D2D1::Point2F(450.0f, 290.0f), false);
+        flush();
+        CHECK(engine.HasSelection()); // the loop crosses the rightmost strokes
+
+        // Alt+drag clone of the whole group, one frame per move.
+        engine.SelectAll();
+        CHECK(engine.GetSelectedCount() == 5);
+        flush();
+        const D2D1_POINT_2F start = D2D1::Point2F(330.0f, 360.0f);
+        CHECK(engine.IsPointInSelection(start));
+        engine.BeginStroke(start, false, -1.0f, /*altHeld=*/true);
+        int frozen = 0;
+        D2D1_POINT_2F p = start;
+        for (int k = 1; k <= 15; ++k) {
+            p = D2D1::Point2F(start.x + 17.0f * static_cast<float>(k), start.y + 6.0f * static_cast<float>(k));
+            engine.AddStrokePoint(p, false);
+            frozen += engine.HasPendingUpdate() ? 0 : 1;
+            CHECK(flush().needsRender);
+        }
+        CHECK(frozen == 0);
+        engine.AddStrokePoint(p, false);
+        CHECK(!engine.HasPendingUpdate());
+        engine.AddStrokePoint(D2D1::Point2F(p.x + 0.2f, p.y + 0.2f), false); // same whole-pixel offset
+        CHECK(!engine.HasPendingUpdate());
+        engine.EndStroke(p, false);
+        flush();
+        CHECK(engine.GetStrokeCount() == 10);
+        CHECK(engine.GetSelectedCount() == 5);
+        CHECK(!engine.HasPendingUpdate());
+
+        // A clone dropped back where it started adds nothing, and its overlay
+        // copy must be erased even though the selection box did not move.
+        const D2D1_POINT_2F back = p;
+        engine.BeginStroke(back, false, -1.0f, /*altHeld=*/true);
+        engine.AddStrokePoint(D2D1::Point2F(back.x + 80.0f, back.y + 40.0f), false);
+        flush();
+        engine.AddStrokePoint(back, false);
+        flush();
+        engine.EndStroke(back, false);
+        CHECK(engine.HasPendingUpdate());
+        CHECK(flush().needsRender);
+        CHECK(engine.GetStrokeCount() == 10);
         engine.ClearDeviceResources();
     }
 

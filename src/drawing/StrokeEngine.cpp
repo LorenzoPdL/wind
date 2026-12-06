@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 #include <span>
 #include <utility>
@@ -79,7 +80,11 @@ constexpr D2D1_COLOR_F kCursorCoreColor{ 1.0f, 1.0f, 1.0f, 1.0f };
 // Lasso selection (DIP, scaled by the monitor DPI).
 constexpr float kSelectClickTravelDip = 6.0f; // drags shorter than this are clicks
 constexpr float kSelectPickRadiusDip = 6.0f;  // click-select tolerance around the cursor
-constexpr float kLassoPointSpacingDip = 1.5f;
+// The live loop keeps a vertex only where the path bends away from a straight
+// chord by more than this, so even a long scribbled loop stays light to fill
+// and stroke every frame (and to hit test on release) at any polling rate.
+constexpr float kLassoSimplifyToleranceDip = 0.75f;
+constexpr size_t kLassoMaxRun = 64; // samples one chord may absorb (bounds per-sample cost)
 constexpr float kDuplicateOffsetDip = 16.0f;  // Ctrl+D / paste step
 constexpr float kSelectionBoxPadDip = 4.0f;
 constexpr float kSelectionBoxRadiusDip = 5.0f;
@@ -95,6 +100,9 @@ constexpr D2D1_COLOR_F kSelectionAccent{ 0.039f, 0.518f, 1.0f, 1.0f }; // #0A84F
 constexpr D2D1_COLOR_F kSelectionGlow{ 0.392f, 0.824f, 1.0f, 1.0f };   // #64D2FF
 constexpr D2D1_COLOR_F kSelectionHalo{ 0.0f, 0.0f, 0.0f, 0.35f };
 constexpr D2D1_COLOR_F kLassoCore{ 1.0f, 1.0f, 1.0f, 0.95f };
+// A dragged group larger than this (strokes far off the canvas) is drawn
+// directly each frame instead of through a cached bitmap of that size.
+constexpr float kDragCacheMaxCanvasAreas = 2.0f;
 
 // ----------------------------------------------------------------------------
 // Geometry math
@@ -1038,8 +1046,7 @@ bool HitTestStroke(const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b, float eras
 // Lasso hit testing
 // ----------------------------------------------------------------------------
 
-// Even-odd rule, matching how the lasso fill is drawn (D2D1_FILL_MODE_ALTERNATE),
-// so a self-crossing loop selects exactly the regions it visibly shades.
+// Even-odd point-in-polygon for small polygons (arrowheads, shape outlines).
 bool PointInPolygon(D2D1_POINT_2F p, PointSpan poly) noexcept
 {
     if (poly.size() < 3) {
@@ -1061,30 +1068,122 @@ bool PointInRect(D2D1_POINT_2F p, const D2D1_RECT_F& r) noexcept
     return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
 }
 
+// The released lasso loop with its edges bucketed into horizontal bands, so a
+// hit test only visits the few edges near the tested point or segment.
+// Without it, releasing a long loop over a dense drawing cost
+// O(stroke points x loop edges) and stalled for well over a frame.
+class LassoPolygon {
+public:
+    LassoPolygon(PointSpan poly, const D2D1_RECT_F& box) : poly_(poly), box_(box)
+    {
+        const size_t edges = poly.size() >= 2 ? poly.size() : 0;
+        const size_t bands = std::clamp<size_t>(edges / 4, 1, 1024);
+        const float height = box.bottom - box.top;
+        bandScale_ = height > 0.0f ? static_cast<float>(bands) / height : 0.0f;
+        bandStart_.assign(bands + 1, 0);
+        for (size_t e = 0; e < edges; ++e) {
+            const auto [lo, hi] = EdgeBands(e);
+            for (size_t b = lo; b <= hi; ++b) {
+                ++bandStart_[b + 1];
+            }
+        }
+        for (size_t b = 0; b < bands; ++b) {
+            bandStart_[b + 1] += bandStart_[b];
+        }
+        bandEdges_.resize(bandStart_.back());
+        std::vector<uint32_t> fill(bandStart_.begin(), bandStart_.end() - 1);
+        for (size_t e = 0; e < edges; ++e) {
+            const auto [lo, hi] = EdgeBands(e);
+            for (size_t b = lo; b <= hi; ++b) {
+                bandEdges_[fill[b]++] = static_cast<uint32_t>(e);
+            }
+        }
+    }
+
+    const D2D1_RECT_F& Box() const noexcept { return box_; }
+    D2D1_POINT_2F First() const noexcept { return poly_.front(); }
+
+    // Even-odd rule, matching how the lasso fill is drawn (D2D1_FILL_MODE_ALTERNATE),
+    // so a self-crossing loop selects exactly the regions it visibly shades.
+    bool Contains(D2D1_POINT_2F p) const noexcept
+    {
+        if (poly_.size() < 3 || !PointInRect(p, box_)) {
+            return false;
+        }
+        bool inside = false;
+        const size_t band = BandOf(p.y);
+        for (uint32_t k = bandStart_[band]; k < bandStart_[band + 1]; ++k) {
+            const D2D1_POINT_2F a = poly_[bandEdges_[k]];
+            const D2D1_POINT_2F b = poly_[(bandEdges_[k] + 1) % poly_.size()];
+            if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    bool Crosses(D2D1_POINT_2F a, D2D1_POINT_2F b) const noexcept
+    {
+        const float minX = std::min(a.x, b.x);
+        const float maxX = std::max(a.x, b.x);
+        const float minY = std::min(a.y, b.y);
+        const float maxY = std::max(a.y, b.y);
+        if (poly_.size() < 2 || maxX < box_.left || minX > box_.right || maxY < box_.top || minY > box_.bottom) {
+            return false;
+        }
+        for (size_t band = BandOf(minY), last = BandOf(maxY); band <= last; ++band) {
+            for (uint32_t k = bandStart_[band]; k < bandStart_[band + 1]; ++k) {
+                const D2D1_POINT_2F c = poly_[bandEdges_[k]];
+                const D2D1_POINT_2F d = poly_[(bandEdges_[k] + 1) % poly_.size()];
+                if (std::max(c.x, d.x) < minX || std::min(c.x, d.x) > maxX || std::max(c.y, d.y) < minY ||
+                    std::min(c.y, d.y) > maxY) {
+                    continue;
+                }
+                if (SegmentsIntersect(a, b, c, d)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    size_t BandOf(float y) const noexcept
+    {
+        const float band = std::floor((y - box_.top) * bandScale_);
+        return static_cast<size_t>(std::clamp(band, 0.0f, static_cast<float>(bandStart_.size() - 2)));
+    }
+
+    std::pair<size_t, size_t> EdgeBands(size_t e) const noexcept
+    {
+        const float ya = poly_[e].y;
+        const float yb = poly_[(e + 1) % poly_.size()].y;
+        return { BandOf(std::min(ya, yb)), BandOf(std::max(ya, yb)) };
+    }
+
+    PointSpan poly_;
+    D2D1_RECT_F box_;
+    float bandScale_ = 0.0f;           // bands per pixel of box height
+    std::vector<uint32_t> bandStart_;  // band b owns bandEdges_[bandStart_[b] .. bandStart_[b + 1])
+    std::vector<uint32_t> bandEdges_;  // index of each edge's first vertex
+};
+
 // True when `line` (closed: last vertex joins the first) has a vertex inside
 // the implicitly closed lasso polygon or crosses one of its edges.
-bool PolylineTouchesPolygon(PointSpan line, bool closed, PointSpan poly, const D2D1_RECT_F& polyBox) noexcept
+bool PolylineTouchesPolygon(PointSpan line, bool closed, const LassoPolygon& lasso) noexcept
 {
     for (const D2D1_POINT_2F& p : line) {
-        if (PointInRect(p, polyBox) && PointInPolygon(p, poly)) {
+        if (lasso.Contains(p)) {
             return true;
         }
     }
-    if (line.size() < 2 || poly.size() < 2) {
+    if (line.size() < 2) {
         return false;
     }
     const size_t segments = closed ? line.size() : line.size() - 1;
     for (size_t i = 0; i < segments; ++i) {
-        const D2D1_POINT_2F a = line[i];
-        const D2D1_POINT_2F b = line[(i + 1) % line.size()];
-        if (std::max(a.x, b.x) < polyBox.left || std::min(a.x, b.x) > polyBox.right ||
-            std::max(a.y, b.y) < polyBox.top || std::min(a.y, b.y) > polyBox.bottom) {
-            continue;
-        }
-        for (size_t k = 0; k < poly.size(); ++k) {
-            if (SegmentsIntersect(a, b, poly[k], poly[(k + 1) % poly.size()])) {
-                return true;
-            }
+        if (lasso.Crosses(line[i], line[(i + 1) % line.size()])) {
+            return true;
         }
     }
     return false;
@@ -1147,13 +1246,13 @@ void FlattenBoxShape(const Stroke& s, std::vector<D2D1_POINT_2F>& out)
 // A stroke is lassoed when any part of its rendered geometry lies inside the
 // loop or crosses it. Filled areas (shape fills, arrowheads) also count when
 // the loop lies entirely inside them.
-bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, PointSpan poly, const D2D1_RECT_F& polyBox,
+bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, const LassoPolygon& lasso,
                           std::vector<D2D1_POINT_2F>& scratch)
 {
-    if (s.tool == ToolType::Eraser || s.points.empty() || poly.empty()) {
+    if (s.tool == ToolType::Eraser || s.points.empty()) {
         return false;
     }
-    if (!RectsIntersect(CachedBounds(s, dpiScale), Inflate(polyBox, 1.0f))) {
+    if (!RectsIntersect(CachedBounds(s, dpiScale), Inflate(lasso.Box(), 1.0f))) {
         return false;
     }
     const auto& pts = s.points;
@@ -1161,14 +1260,14 @@ bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, PointSpan poly, const
     case ToolType::Pen:
     case ToolType::Highlighter:
         FlattenFreehand(pts, s.smoothed, scratch);
-        return PolylineTouchesPolygon(scratch, false, poly, polyBox);
+        return PolylineTouchesPolygon(scratch, false, lasso);
     case ToolType::Line: {
         const std::array<D2D1_POINT_2F, 2> line{ pts.front(), pts.back() };
-        return PolylineTouchesPolygon(line, false, poly, polyBox);
+        return PolylineTouchesPolygon(line, false, lasso);
     }
     case ToolType::Arrow: {
         const std::array<D2D1_POINT_2F, 2> shaft{ pts.front(), pts.back() };
-        if (PolylineTouchesPolygon(shaft, false, poly, polyBox)) {
+        if (PolylineTouchesPolygon(shaft, false, lasso)) {
             return true;
         }
         const float dx = shaft[1].x - shaft[0].x;
@@ -1180,7 +1279,7 @@ bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, PointSpan poly, const
         const float headLen = ClampedArrowHeadLength(s.width, dpiScale, len, s.doubleArrow);
         const auto headTouches = [&](D2D1_POINT_2F tip, float ux, float uy) {
             const std::array<D2D1_POINT_2F, 3> head = ArrowHeadTriangle(tip, ux, uy, headLen);
-            return PolylineTouchesPolygon(head, true, poly, polyBox) || PointInPolygon(poly.front(), head);
+            return PolylineTouchesPolygon(head, true, lasso) || PointInPolygon(lasso.First(), head);
         };
         return headTouches(shaft[1], dx / len, dy / len) ||
                (s.doubleArrow && headTouches(shaft[0], -dx / len, -dy / len));
@@ -1188,8 +1287,8 @@ bool StrokeTouchesPolygon(const Stroke& s, float dpiScale, PointSpan poly, const
     case ToolType::Rectangle:
     case ToolType::Ellipse:
         FlattenBoxShape(s, scratch);
-        return PolylineTouchesPolygon(scratch, true, poly, polyBox) ||
-               (s.filled && PointInPolygon(poly.front(), scratch));
+        return PolylineTouchesPolygon(scratch, true, lasso) ||
+               (s.filled && PointInPolygon(lasso.First(), scratch));
     case ToolType::Eraser:
     case ToolType::Lasso:
     default:
@@ -1298,8 +1397,12 @@ void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiSc
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
     selectionHidden_ = false;
-    selectionOverlayValid_ = false;
+    boxOverlayValid_ = false;
+    groupOverlayShown_ = false;
+    lassoOverlayValid_ = false;
     lassoPoints_.clear();
+    lassoRun_.clear();
+    ReleaseDragGroupCache();
     clipboardStrokes_.clear();
     pasteSerial_ = 0;
 
@@ -1325,7 +1428,10 @@ void StrokeEngine::PauseSession()
     // The stroke clipboard survives, so copy / paste works across freezes.
     DiscardActiveStroke();
     selectedIndices_.clear();
-    selectionOverlayValid_ = false;
+    boxOverlayValid_ = false;
+    groupOverlayShown_ = false;
+    lassoOverlayValid_ = false;
+    ReleaseDragGroupCache();
     canvasWidth_ = 0;
     canvasHeight_ = 0;
 
@@ -1368,8 +1474,12 @@ void StrokeEngine::ResumeSession(UINT canvasWidth,
     selectedIndices_.clear();
     selectionDrag_ = SelectionDrag::None;
     selectionHidden_ = false;
-    selectionOverlayValid_ = false;
+    boxOverlayValid_ = false;
+    groupOverlayShown_ = false;
+    lassoOverlayValid_ = false;
     lassoPoints_.clear();
+    lassoRun_.clear();
+    ReleaseDragGroupCache();
 
     pendingCommits_.clear();
     pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1423,6 +1533,7 @@ void StrokeEngine::ClearDeviceResources()
     dashFactory_.Reset();
     selectionDashStyle_.Reset();
     selectionDashFactory_.Reset();
+    ReleaseDragGroupCache(); // rebuilt on the next flush, on whatever device is current then
     // A recreated ink target starts blank: rebuild it from the vector history.
     if (!completedStrokes_.empty() || flushedSegments_ > 0) {
         needsReplay_ = true;
@@ -1930,6 +2041,10 @@ DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRe
                 DrawPendingInk(factory, inkTarget);
             }
         }
+        if (ShowsDraggedGroup() && !dragGroupCacheTried_) {
+            ComPtr<ID2D1Factory> factoryHolder;
+            EnsureDragGroupCache(inkTarget, ResolveFactory(factory, inkTarget, factoryHolder));
+        }
     }
 
     DirtyUpdate update;
@@ -1964,7 +2079,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
         return;
     }
     const bool showRing = state_.tool == ToolType::Eraser && cursorVisible_ && !hardwareEraserRing_;
-    if (!drawing_ && !showRing && !virtualCursorVisible_ && !selectionOverlayValid_) {
+    if (!drawing_ && !showRing && !virtualCursorVisible_ && !HasSelectionOverlay()) {
         return;
     }
 
@@ -2014,7 +2129,7 @@ void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext*
         }
     }
 
-    if (selectionOverlayValid_) {
+    if (HasSelectionOverlay()) {
         DrawSelectionOverlay(baseFactory, canvasContext, brush.Get(), dc.style);
     }
 
@@ -2276,6 +2391,7 @@ void StrokeEngine::BeginSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld, bool alt
         selectionDrag_ = SelectionDrag::Lasso;
         lassoAdditive_ = shiftHeld;
         lassoPoints_.assign(1, pt);
+        lassoRun_.clear();
         lassoBounds_ = D2D1::RectF(pt.x, pt.y, pt.x, pt.y);
     }
     RefreshSelectionOverlay();
@@ -2287,23 +2403,52 @@ void StrokeEngine::UpdateSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
     dragShift_ = shiftHeld;
     dragTravel_ = std::max(dragTravel_, Distance(dragStart_, pt));
     if (selectionDrag_ == SelectionDrag::Lasso) {
-        if (Distance(lassoPoints_.back(), pt) >= kLassoPointSpacingDip * dpiScale_) {
-            lassoPoints_.push_back(pt);
-            lassoBounds_ = UnionRect(lassoBounds_, D2D1::RectF(pt.x, pt.y, pt.x, pt.y));
-        }
-    } else if (selectionDrag_ == SelectionDrag::Move && DragEngaged()) {
+        D2D1_RECT_F changed{};
+        RefreshSelectionOverlay(ExtendLasso(pt, changed) ? &changed : nullptr);
+        return;
+    }
+    if (selectionDrag_ == SelectionDrag::Move && DragEngaged()) {
         SetSelectionHidden(true); // one region replay; every later frame is overlay-only
     }
     RefreshSelectionOverlay();
 }
 
+// Moves the loop's live tip to `pt`. The tip slides along while every raw
+// sample since the last fixed vertex stays within kLassoSimplifyToleranceDip
+// of the chord to it; otherwise the old tip becomes a fixed vertex. Returns
+// false when nothing moved; else `changed` bounds the old and new tip, the
+// vertex before them and the loop's start: the only pixels the loop's
+// outline and its even-odd fill can have changed (see RefreshSelectionOverlay()).
+bool StrokeEngine::ExtendLasso(D2D1_POINT_2F pt, D2D1_RECT_F& changed)
+{
+    const D2D1_POINT_2F tip = lassoPoints_.back();
+    if (pt.x == tip.x && pt.y == tip.y) {
+        return false;
+    }
+    const size_t n = lassoPoints_.size();
+    const D2D1_POINT_2F anchor = lassoPoints_[n >= 2 ? n - 2 : 0];
+    const std::array<D2D1_POINT_2F, 4> touched{ lassoPoints_.front(), anchor, tip, pt };
+    changed = PointsBounds(touched, 0, touched.size() - 1, 0.0f);
+
+    const float tolerance = kLassoSimplifyToleranceDip * dpiScale_;
+    const bool slideTip = n >= 2 && lassoRun_.size() < kLassoMaxRun &&
+                          std::all_of(lassoRun_.begin(), lassoRun_.end(), [&](D2D1_POINT_2F q) {
+                              return PointToSegmentDistSq(q, anchor, pt) <= tolerance * tolerance;
+                          });
+    if (slideTip) {
+        lassoPoints_.back() = pt;
+        lassoRun_.push_back(pt);
+    } else {
+        lassoPoints_.push_back(pt);
+        lassoRun_.assign(1, pt);
+    }
+    lassoBounds_ = UnionRect(lassoBounds_, D2D1::RectF(pt.x, pt.y, pt.x, pt.y));
+    return true;
+}
+
 void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
 {
-    UpdateSelectionDrag(pt, shiftHeld);
-    if (selectionDrag_ == SelectionDrag::Lasso && (lassoPoints_.back().x != pt.x || lassoPoints_.back().y != pt.y)) {
-        lassoPoints_.push_back(pt); // the loop always closes at the release point
-        lassoBounds_ = UnionRect(lassoBounds_, D2D1::RectF(pt.x, pt.y, pt.x, pt.y));
-    }
+    UpdateSelectionDrag(pt, shiftHeld); // the loop's tip, and so its closing edge, is now the release point
     const SelectionDrag drag = selectionDrag_;
     const bool engaged = DragEngaged();
     const D2D1_POINT_2F offset = DragOffset();
@@ -2315,10 +2460,10 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
         if (engaged) {
             std::vector<size_t> next = lassoAdditive_ ? selectedIndices_ : std::vector<size_t>{};
             std::vector<D2D1_POINT_2F> scratch;
+            const LassoPolygon lasso(lassoPoints_, PointsBounds(lassoPoints_, 0, lassoPoints_.size() - 1, 0.0f));
             for (size_t i = 0; i < completedStrokes_.size(); ++i) {
                 const bool already = lassoAdditive_ && IsSelected(i);
-                if (!already && StrokeTouchesPolygon(completedStrokes_[i], dpiScale_, lassoPoints_, lassoBounds_,
-                                                     scratch)) {
+                if (!already && StrokeTouchesPolygon(completedStrokes_[i], dpiScale_, lasso, scratch)) {
                     next.push_back(i);
                 }
             }
@@ -2358,6 +2503,8 @@ void StrokeEngine::EndSelectionDrag(D2D1_POINT_2F pt, bool shiftHeld)
         break;
     }
     lassoPoints_.clear();
+    lassoRun_.clear();
+    ReleaseDragGroupCache();
     RefreshSelectionOverlay();
     SyncHistoryFlags();
 }
@@ -2369,6 +2516,8 @@ void StrokeEngine::CancelSelectionDrag()
     }
     selectionDrag_ = SelectionDrag::None;
     lassoPoints_.clear();
+    lassoRun_.clear();
+    ReleaseDragGroupCache();
     SetSelectionHidden(false);
     RefreshSelectionOverlay();
 }
@@ -2486,40 +2635,135 @@ D2D1_RECT_F StrokeEngine::SelectionBox() const noexcept
     return Inflate(selectionBounds_, kSelectionBoxPadDip * dpiScale_);
 }
 
-// Full bounds of everything DrawSelectionOverlay() paints right now.
-bool StrokeEngine::ComputeSelectionOverlayBounds(D2D1_RECT_F& bounds) const
+bool StrokeEngine::ShowsDraggedGroup() const noexcept
 {
-    bool any = false;
-    const auto add = [&](const D2D1_RECT_F& r) {
-        bounds = any ? UnionRect(bounds, r) : r;
-        any = true;
-    };
-    if (!selectedIndices_.empty()) {
-        const D2D1_POINT_2F offset = DragOffset();
-        const float reach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
-        add(Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), reach));
-    }
-    if (selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2) {
-        add(Inflate(lassoBounds_, (kLassoLineDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad));
-    }
-    return any;
+    return (selectionDrag_ == SelectionDrag::Move && selectionHidden_) ||
+           (selectionDrag_ == SelectionDrag::Clone && DragEngaged());
 }
 
-void StrokeEngine::RefreshSelectionOverlay()
+bool StrokeEngine::ShowsLassoLoop() const noexcept
 {
-    D2D1_RECT_F next{};
-    const bool show = ComputeSelectionOverlayBounds(next);
-    if (show && selectionOverlayValid_ && RectEquals(next, selectionOverlayBounds_)) {
+    return selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2;
+}
+
+// Bounds of the selection box (with the dragged group inside it) as
+// DrawSelectionOverlay() paints it right now.
+bool StrokeEngine::ComputeSelectionBoxOverlayBounds(D2D1_RECT_F& bounds) const
+{
+    if (selectedIndices_.empty()) {
+        return false;
+    }
+    const D2D1_POINT_2F offset = DragOffset();
+    const float reach = (kSelectionCornerWidthDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
+    bounds = Inflate(OffsetRect(SelectionBox(), offset.x, offset.y), reach);
+    return true;
+}
+
+float StrokeEngine::LassoOverlayPad() const noexcept
+{
+    return (kLassoLineDip + kSelectionHaloDip) * dpiScale_ + kDirtyExtraPad;
+}
+
+bool StrokeEngine::HasSelectionOverlay() const noexcept
+{
+    return boxOverlayValid_ || lassoOverlayValid_;
+}
+
+// Dirties what the selection overlay changed. Comparing overall bounds is not
+// enough: a lasso vertex added inside the loop's existing bounds (the second
+// half of every loop) or the dragged group appearing in place keep them
+// equal, which used to freeze the loop on screen until the pointer left its
+// bounds. Nothing is dirtied when nothing visible changed.
+void StrokeEngine::RefreshSelectionOverlay(const D2D1_RECT_F* lassoChange)
+{
+    D2D1_RECT_F box{};
+    const bool showBox = ComputeSelectionBoxOverlayBounds(box);
+    const bool showGroup = ShowsDraggedGroup();
+    if (showBox != boxOverlayValid_ || showGroup != groupOverlayShown_ ||
+        (showBox && !RectEquals(box, boxOverlayBounds_))) {
+        if (boxOverlayValid_) {
+            AddDirty(boxOverlayBounds_);
+        }
+        if (showBox) {
+            AddDirty(box);
+        }
+    }
+    boxOverlayBounds_ = box;
+    boxOverlayValid_ = showBox;
+    groupOverlayShown_ = showGroup;
+
+    const bool showLasso = ShowsLassoLoop();
+    const D2D1_RECT_F lasso = Inflate(lassoBounds_, LassoOverlayPad());
+    if (showLasso != lassoOverlayValid_) {
+        if (lassoOverlayValid_) {
+            AddDirty(lassoOverlayBounds_);
+        }
+        if (showLasso) {
+            AddDirty(lasso);
+        }
+    } else if (showLasso && lassoChange != nullptr) {
+        // Moving the tip replaces only the loop's last edges and its closing
+        // edge; with even-odd fill the shaded area changes only inside the
+        // polygon those edges form, and earlier dashes keep their phase.
+        AddDirty(Inflate(*lassoChange, LassoOverlayPad()));
+    }
+    lassoOverlayBounds_ = lasso;
+    lassoOverlayValid_ = showLasso;
+}
+
+// Renders the dragged group once into a bitmap covering its whole-pixel
+// bounds. Drag offsets are whole pixels too, so blitting it with
+// nearest-neighbor sampling reproduces direct drawing pixel for pixel.
+void StrokeEngine::EnsureDragGroupCache(ID2D1BitmapRenderTarget* inkTarget, ID2D1Factory* factory)
+{
+    dragGroupCacheTried_ = true;
+    const D2D1_RECT_F rect = D2D1::RectF(std::floor(selectionBounds_.left), std::floor(selectionBounds_.top),
+                                         std::ceil(selectionBounds_.right), std::ceil(selectionBounds_.bottom));
+    const float width = rect.right - rect.left;
+    const float height = rect.bottom - rect.top;
+    const float maxSide = static_cast<float>(inkTarget->GetMaximumBitmapSize());
+    const float canvasArea = static_cast<float>(canvasWidth_) * static_cast<float>(canvasHeight_);
+    const float maxArea = kDragCacheMaxCanvasAreas * canvasArea;
+    if (!(width >= 1.0f && height >= 1.0f) || width > maxSide || height > maxSide || width * height > maxArea) {
         return;
     }
-    if (selectionOverlayValid_) {
-        AddDirty(selectionOverlayBounds_);
+
+    const D2D1_SIZE_U pixels = D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height));
+    const D2D1_PIXEL_FORMAT format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    ComPtr<ID2D1BitmapRenderTarget> target;
+    HRESULT hr = inkTarget->CreateCompatibleRenderTarget(nullptr, &pixels, &format,
+                                                         D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &target);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateCompatibleRenderTarget (drag group)", hr);
+        return;
     }
-    if (show) {
-        AddDirty(next);
+    const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                    [this](size_t i) { return completedStrokes_[i].dashed; });
+    const bool drawn = RunInkSession(target.Get(), [&](ID2D1DeviceContext*, ID2D1SolidColorBrush* brush) {
+        target->Clear(kTransparent);
+        target->SetTransform(D2D1::Matrix3x2F::Translation(-rect.left, -rect.top));
+        DrawContext dc;
+        dc.factory = factory;
+        dc.target = target.Get();
+        dc.brush = brush;
+        dc.style = EnsureStrokeStyle(factory);
+        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+        dc.dpiScale = dpiScale_;
+        for (const size_t i : selectedIndices_) {
+            DrawStroke(dc, completedStrokes_[i]);
+        }
+    });
+    if (!drawn || FAILED(hr = target->GetBitmap(&dragGroupBitmap_))) {
+        dragGroupBitmap_.Reset();
+        return;
     }
-    selectionOverlayBounds_ = next;
-    selectionOverlayValid_ = show;
+    dragGroupRect_ = rect;
+}
+
+void StrokeEngine::ReleaseDragGroupCache() noexcept
+{
+    dragGroupBitmap_.Reset();
+    dragGroupCacheTried_ = false;
 }
 
 void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContext* context,
@@ -2529,23 +2773,26 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
     const D2D1_POINT_2F offset = DragOffset();
 
     // The dragged group (move: hidden from the ink layer) or its clones.
-    const bool showGroup = (selectionDrag_ == SelectionDrag::Move && selectionHidden_) ||
-                           (selectionDrag_ == SelectionDrag::Clone && DragEngaged());
-    if (showGroup) {
-        const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
-                                        [this](size_t i) { return completedStrokes_[i].dashed; });
-        DrawContext dc;
-        dc.factory = factory;
-        dc.target = context;
-        dc.brush = brush;
-        dc.style = roundStyle;
-        dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
-        dc.dpiScale = s;
+    if (ShowsDraggedGroup()) {
         D2D1_MATRIX_3X2_F previous{};
         context->GetTransform(&previous);
         context->SetTransform(D2D1::Matrix3x2F::Translation(offset.x, offset.y) * previous);
-        for (const size_t i : selectedIndices_) {
-            DrawStroke(dc, completedStrokes_[i]);
+        if (dragGroupBitmap_) {
+            context->DrawBitmap(dragGroupBitmap_.Get(), &dragGroupRect_, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                                nullptr, nullptr);
+        } else {
+            const bool dashed = std::any_of(selectedIndices_.begin(), selectedIndices_.end(),
+                                            [this](size_t i) { return completedStrokes_[i].dashed; });
+            DrawContext dc;
+            dc.factory = factory;
+            dc.target = context;
+            dc.brush = brush;
+            dc.style = roundStyle;
+            dc.dashedStyle = dashed ? EnsureDashedStrokeStyle(factory) : nullptr;
+            dc.dpiScale = s;
+            for (const size_t i : selectedIndices_) {
+                DrawStroke(dc, completedStrokes_[i]);
+            }
         }
         context->SetTransform(previous);
     }
@@ -2599,7 +2846,7 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
     }
 
     // Lasso loop in progress: translucent fill, haloed white core, accent dashes.
-    if (selectionDrag_ == SelectionDrag::Lasso && DragEngaged() && lassoPoints_.size() >= 2 && factory) {
+    if (ShowsLassoLoop() && factory) {
         ComPtr<ID2D1PathGeometry> loop;
         ComPtr<ID2D1GeometrySink> sink;
         HRESULT hr = factory->CreatePathGeometry(&loop);
@@ -2607,7 +2854,7 @@ void StrokeEngine::DrawSelectionOverlay(ID2D1Factory* factory, ID2D1DeviceContex
             hr = loop->Open(&sink);
         }
         if (SUCCEEDED(hr)) {
-            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); // matches PointInPolygon()
+            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); // matches LassoPolygon::Contains()
             sink->BeginFigure(lassoPoints_.front(), D2D1_FIGURE_BEGIN_FILLED);
             sink->AddLines(lassoPoints_.data() + 1, static_cast<UINT32>(lassoPoints_.size() - 1));
             sink->EndFigure(D2D1_FIGURE_END_CLOSED);

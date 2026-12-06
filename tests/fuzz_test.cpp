@@ -12,6 +12,8 @@
 //      pixel (strictly after history edits, loosely while drawing because
 //      incremental segments anti-alias their joins slightly differently).
 //   3. A timing report for whole-stroke erasing on a heavy drawing.
+//   4. Lasso: a dragged (cached) group must render exactly like the dropped
+//      result, and a timing report for complex lasso loops and group drags.
 //
 // Usage: wind_fuzz_test [seed] [rounds]
 // Exit code 0 on success; non-zero with the failing seed / round on stderr.
@@ -302,21 +304,54 @@ PixelDiff Compare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
     return d;
 }
 
+// Composes one presented frame the way FreezeCanvas::RenderLayers() does:
+// opaque backdrop, ink layer, live overlay, all clipped to the dirty rect.
+bool ComposeFrame(ID2D1Factory1* factory, wind::StrokeEngine& engine, InkSurface& ink, InkSurface& frame,
+                  const wind::DirtyUpdate& update, const D2D1_COLOR_F& backdrop)
+{
+    wind::ComPtr<ID2D1DeviceContext> context;
+    REQUIRE(SUCCEEDED(frame.target->QueryInterface(IID_PPV_ARGS(&context))));
+    wind::ComPtr<ID2D1Bitmap> inkBitmap;
+    ink.target->GetBitmap(&inkBitmap);
+    REQUIRE(inkBitmap);
+    const D2D1_SIZE_F size = inkBitmap->GetSize();
+    const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, size.width, size.height);
+    const bool clipped = update.needsRender && !update.fullRedraw;
+    context->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    context->SetTransform(D2D1::Matrix3x2F::Identity());
+    context->BeginDraw();
+    if (clipped) {
+        const RECT& r = update.dirtyRect;
+        context->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(r.left), static_cast<float>(r.top),
+                                                 static_cast<float>(r.right), static_cast<float>(r.bottom)),
+                                     D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    context->Clear(backdrop);
+    context->DrawBitmap(inkBitmap.Get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
+    engine.RenderLiveOverlay(factory, context.Get());
+    if (clipped) {
+        context->PopAxisAlignedClip();
+    }
+    REQUIRE(SUCCEEDED(context->EndDraw()));
+    return true;
+}
+
 class EngineFuzzer {
 public:
     EngineFuzzer(wind::GraphicsDevice& graphics, Rng& rng) : graphics_(graphics), rng_(rng) {}
 
     bool Init()
     {
-        return CreateInkSurface(graphics_, kW, kH, live_) && CreateInkSurface(graphics_, kW, kH, oracle_);
+        return CreateInkSurface(graphics_, kW, kH, live_) && CreateInkSurface(graphics_, kW, kH, oracle_) &&
+               CreateInkSurface(graphics_, kW, kH, frame_);
     }
 
     bool RunRound(int round)
     {
         g_round = round;
-        const float dpi = rng_.Pick(std::vector<float>{ 1.0f, 1.25f, 1.5f, 2.0f });
+        dpi_ = rng_.Pick(std::vector<float>{ 1.0f, 1.25f, 1.5f, 2.0f });
         engine_ = wind::StrokeEngine{};
-        engine_.ResetSession(kW, kH, dpi);
+        engine_.ResetSession(kW, kH, dpi_);
         log_.clear();
         ClearSurface(live_);
         RandomizeConfig();
@@ -347,6 +382,8 @@ public:
 private:
     static constexpr UINT kW = 480;
     static constexpr UINT kH = 320;
+    static constexpr float kSelectClickTravelDip = 6.0f; // StrokeEngine's click-vs-drag threshold
+    float dpi_ = 1.0f;
 
     void RandomizeConfig()
     {
@@ -380,6 +417,16 @@ private:
 
     wind::DirtyUpdate Flush() { return engine_.FlushToInkTarget(Factory(), live_.target.Get()); }
 
+    // A frame boundary that also renders the live overlay (lasso loop,
+    // dragged group from its cached bitmap) the way the canvas presents it.
+    void Present()
+    {
+        const wind::DirtyUpdate u = Flush();
+        if (u.needsRender) {
+            ComposeFrame(Factory(), engine_, live_, frame_, u, D2D1::ColorF(0.3f, 0.3f, 0.3f, 1.0f));
+        }
+    }
+
     // Operation trace for the current round, printed when a check fails.
     void Log(const char* op)
     {
@@ -408,7 +455,7 @@ private:
             if (r < 70) {
                 Log("add point"); engine_.AddStrokePoint(Point(), rng_.Chance(0.08), Pressure());
             } else if (r < 85) {
-                Flush(); // a frame boundary mid-stroke
+                Present(); // a frame boundary mid-stroke
             } else if (r < 93) {
                 Log("end stroke"); engine_.EndStroke(Point(), rng_.Chance(0.1), Pressure());
                 Flush();
@@ -507,8 +554,11 @@ private:
         engine_.BeginStroke(from, shift, -1.0f, alt);
         for (int i = 0; i < samples; ++i) {
             engine_.AddStrokePoint(Point(), rng_.Chance(0.2) ? !shift : shift);
+            if (rng_.Chance(0.1)) {
+                Log("  device lost mid-drag"); engine_.ClearDeviceResources();
+            }
             if (rng_.Chance(0.3)) {
-                Flush();
+                Present();
             }
         }
         if (rng_.Chance(0.08)) {
@@ -518,24 +568,48 @@ private:
         }
     }
 
-    // A rough random ellipse loop (Shift: add to the selection).
+    // A rough random ellipse loop or a self-intersecting scribble (Shift: add
+    // to the selection). Once the loop shows, every pointer move must queue a
+    // frame: moves inside the loop's existing bounds used to freeze it.
     void LassoLoop(bool shift)
     {
         const D2D1_POINT_2F c = D2D1::Point2F(rng_.Float(0.0f, kW), rng_.Float(0.0f, kH));
         const float rx = rng_.Float(4.0f, 240.0f);
         const float ry = rng_.Float(4.0f, 160.0f);
-        engine_.BeginStroke(D2D1::Point2F(c.x + rx, c.y), shift);
-        const int n = rng_.Int(3, 40);
+        const bool scribble = rng_.Chance(0.35);
+        const D2D1_POINT_2F start = scribble ? c : D2D1::Point2F(c.x + rx, c.y);
+        engine_.BeginStroke(start, shift);
+        const int n = scribble ? rng_.Int(20, 200) : rng_.Int(3, 40);
+        D2D1_POINT_2F prev = start;
+        D2D1_POINT_2F walk = c;
+        float travel = 0.0f;
         for (int i = 1; i <= n; ++i) {
-            const float a = 6.2832f * static_cast<float>(i) / static_cast<float>(n);
-            engine_.AddStrokePoint(D2D1::Point2F(c.x + rx * std::cos(a) + rng_.Float(-6.0f, 6.0f),
-                                                 c.y + ry * std::sin(a) + rng_.Float(-6.0f, 6.0f)),
-                                   shift);
-            if (rng_.Chance(0.1)) {
-                Flush();
+            D2D1_POINT_2F p{};
+            if (scribble) {
+                walk.x = std::clamp(walk.x + rng_.Float(-25.0f, 25.0f), c.x - rx, c.x + rx);
+                walk.y = std::clamp(walk.y + rng_.Float(-25.0f, 25.0f), c.y - ry, c.y + ry);
+                p = walk;
+            } else {
+                const float a = 6.2832f * static_cast<float>(i) / static_cast<float>(n);
+                p = D2D1::Point2F(c.x + rx * std::cos(a) + rng_.Float(-6.0f, 6.0f),
+                                  c.y + ry * std::sin(a) + rng_.Float(-6.0f, 6.0f));
+            }
+            const bool alreadyQueued = engine_.HasPendingUpdate();
+            engine_.AddStrokePoint(p, shift);
+            travel = std::max(travel, std::hypot(p.x - start.x, p.y - start.y));
+            // A press inside the current selection box starts a move instead.
+            const bool loopVisible =
+                !engine_.IsDraggingSelection() && travel >= kSelectClickTravelDip * dpi_ + 0.01f;
+            if (loopVisible && !alreadyQueued && (p.x != prev.x || p.y != prev.y) &&
+                !CHECK(engine_.HasPendingUpdate())) {
+                std::fprintf(stderr, "  lasso move %d to (%.1f, %.1f) queued no frame\n", i, p.x, p.y);
+            }
+            prev = p;
+            if (rng_.Chance(0.4)) {
+                Present();
             }
         }
-        engine_.EndStroke(D2D1::Point2F(c.x + rx, c.y), shift);
+        engine_.EndStroke(scribble ? start : D2D1::Point2F(c.x + rx, c.y), shift);
     }
 
     // One random Lasso operation. Every edit must leave the incrementally
@@ -785,6 +859,7 @@ private:
     wind::StrokeEngine engine_;
     InkSurface live_;
     InkSurface oracle_;
+    InkSurface frame_; // presented frames (ink + live overlay)
     D2D1_POINT_2F cursor_{ 100.0f, 100.0f };
 };
 
@@ -1195,6 +1270,257 @@ bool BenchmarkErase(wind::GraphicsDevice& graphics, Rng& rng)
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// 4. Lasso loop / group drag frame cost and drag overlay parity
+// ----------------------------------------------------------------------------
+
+struct FrameStats {
+    int frames = 0;
+    int frozen = 0; // pointer moved but nothing was queued for presentation
+    double totalMs = 0.0;
+    double worstMs = 0.0;
+
+    void Add(double ms)
+    {
+        ++frames;
+        totalMs += ms;
+        worstMs = std::max(worstMs, ms);
+    }
+    double Average() const { return frames > 0 ? totalMs / frames : 0.0; }
+};
+
+// Feeds `samples` pointer samples, presenting a frame (flush + compose) every
+// `samplesPerFrame` samples like a 1 kHz mouse on a ~120 Hz display. Once the
+// pointer has left the click radius, every frame must have something queued.
+FrameStats DriveFrames(ID2D1Factory1* factory, wind::StrokeEngine& engine, InkSurface& ink, InkSurface& frame,
+                       const std::vector<D2D1_POINT_2F>& samples, int samplesPerFrame, bool alt, float clickRadius)
+{
+    FrameStats stats;
+    const D2D1_COLOR_F backdrop = D2D1::ColorF(0.2f, 0.25f, 0.3f, 1.0f);
+    engine.BeginStroke(samples.front(), false, -1.0f, alt);
+    float travel = 0.0f;
+    for (size_t i = 1; i < samples.size(); ++i) {
+        engine.AddStrokePoint(samples[i], false);
+        travel = std::max(travel, std::hypot(samples[i].x - samples[0].x, samples[i].y - samples[0].y));
+        if (i % static_cast<size_t>(samplesPerFrame) != 0 && i + 1 != samples.size()) {
+            continue;
+        }
+        stats.frozen += (engine.HasPendingUpdate() || travel < clickRadius + 0.01f) ? 0 : 1;
+        const auto t0 = std::chrono::steady_clock::now();
+        const wind::DirtyUpdate u = engine.FlushToInkTarget(factory, ink.target.Get());
+        ComposeFrame(factory, engine, ink, frame, u, backdrop);
+        stats.Add(MillisSince(t0));
+    }
+    return stats;
+}
+
+// A long self-intersecting loop: a wobbling rose curve sampled ~1 px apart,
+// i.e. what a fast hand produces with a 1 kHz mouse.
+std::vector<D2D1_POINT_2F> ComplexLassoPath(UINT w, UINT h, Rng& rng)
+{
+    std::vector<D2D1_POINT_2F> path;
+    const float cx = w * 0.5f;
+    const float cy = h * 0.5f;
+    const float radius = std::min(w, h) * 0.42f;
+    D2D1_POINT_2F last = D2D1::Point2F(cx + radius, cy);
+    path.push_back(last);
+    for (float t = 0.0f; t < 6.2832f; t += 0.00025f) {
+        const float r = radius * (0.55f + 0.45f * std::cos(5.0f * t));
+        const D2D1_POINT_2F p = D2D1::Point2F(cx + r * std::cos(t) + rng.Float(-0.6f, 0.6f),
+                                              cy + r * std::sin(t) + rng.Float(-0.6f, 0.6f));
+        if (std::hypot(p.x - last.x, p.y - last.y) >= 1.0f) {
+            path.push_back(p);
+            last = p;
+        }
+    }
+    return path;
+}
+
+bool BenchmarkLassoAndDrag(wind::GraphicsDevice& graphics, Rng& rng)
+{
+    constexpr UINT kW = 2560;
+    constexpr UINT kH = 1440;
+    InkSurface ink;
+    InkSurface frame;
+    REQUIRE(CreateInkSurface(graphics, kW, kH, ink));
+    REQUIRE(CreateInkSurface(graphics, kW, kH, frame));
+    ID2D1Factory1* factory = graphics.GetD2DFactory();
+
+    constexpr float kDpi = 1.5f;
+    constexpr float kClickRadius = 6.0f * kDpi; // StrokeEngine's click-vs-drag travel
+    wind::StrokeEngine engine;
+    engine.ResetSession(kW, kH, kDpi);
+    wind::AppConfig cfg = wind::AppConfig::Default();
+    cfg.penPressureEnabled = true;
+    engine.SetConfig(cfg);
+    engine.SetTool(wind::ToolType::Pen);
+    constexpr int kStrokes = 300;
+    for (int s = 0; s < kStrokes; ++s) {
+        AddBenchStroke(engine, rng, kW, kH, s % 2 == 0, true);
+        engine.FlushToInkTarget(factory, ink.target.Get());
+    }
+    engine.SetTool(wind::ToolType::Lasso);
+    engine.FlushToInkTarget(factory, ink.target.Get());
+
+    const std::vector<D2D1_POINT_2F> loop = ComplexLassoPath(kW, kH, rng);
+    const FrameStats lasso = DriveFrames(factory, engine, ink, frame, loop, 8, false, kClickRadius);
+    auto t0 = std::chrono::steady_clock::now();
+    engine.EndStroke(loop.back(), false);
+    const double releaseMs = MillisSince(t0);
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    std::printf("         lasso loop (%zu samples, self-intersecting): %d frames, avg %.2f ms, worst %.2f ms, "
+                "%d frozen\n",
+                loop.size(), lasso.frames, lasso.Average(), lasso.worstMs, lasso.frozen);
+    std::printf("         lasso release hit test over %d strokes: %.2f ms (%zu selected)\n", kStrokes, releaseMs,
+                engine.GetSelectedCount());
+    CHECK(lasso.frozen == 0);
+    CHECK(engine.HasSelection());
+
+    CHECK(engine.SelectAll());
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    for (const bool clone : { false, true }) {
+        std::vector<D2D1_POINT_2F> drag;
+        const D2D1_POINT_2F start = D2D1::Point2F(kW * 0.5f, kH * 0.5f);
+        for (int i = 0; i <= 600; ++i) {
+            const float t = static_cast<float>(i) / 600.0f;
+            drag.push_back(D2D1::Point2F(start.x + 300.0f * std::sin(t * 6.2832f), start.y + 400.0f * t));
+        }
+        const FrameStats stats = DriveFrames(factory, engine, ink, frame, drag, 4, clone, kClickRadius);
+        engine.CancelActiveStroke();
+        engine.FlushToInkTarget(factory, ink.target.Get());
+        std::printf("         %s drag of %zu strokes: %d frames, avg %.2f ms, worst %.2f ms, %d frozen\n",
+                    clone ? "clone" : "move ", engine.GetSelectedCount(), stats.frames, stats.Average(),
+                    stats.worstMs, stats.frozen);
+        CHECK(stats.frozen == 0);
+    }
+    engine.ClearDeviceResources();
+    return true;
+}
+
+struct ParityStats {
+    size_t checks = 0;
+    int worstDelta = 0;
+    size_t worstPixels = 0;
+};
+
+// The dragged group must look like the committed result: a frame at the
+// final drag position equals the frame right after the drop. Selecting every
+// stroke keeps Z-order identical on both sides of the drop.
+bool CheckDragOverlayParity(wind::GraphicsDevice& graphics, Rng& rng, int round, ParityStats& stats)
+{
+    constexpr UINT kW = 640;
+    constexpr UINT kH = 420;
+    InkSurface ink;
+    InkSurface during;
+    InkSurface after;
+    REQUIRE(CreateInkSurface(graphics, kW, kH, ink));
+    REQUIRE(CreateInkSurface(graphics, kW, kH, during));
+    REQUIRE(CreateInkSurface(graphics, kW, kH, after));
+    ID2D1Factory1* factory = graphics.GetD2DFactory();
+    g_round = round;
+
+    wind::StrokeEngine engine;
+    engine.ResetSession(kW, kH, rng.Pick(std::vector<float>{ 1.0f, 1.25f, 1.5f, 2.0f }));
+    wind::AppConfig cfg = wind::AppConfig::Default();
+    cfg.penPressureEnabled = rng.Chance(0.5);
+    cfg.shapeFilled = rng.Chance(0.5);
+    cfg.shapeDashed = rng.Chance(0.4);
+    cfg.smoothingEnabled = rng.Chance(0.7);
+    engine.SetConfig(cfg);
+    ClearSurface(ink);
+    const int strokes = rng.Int(1, 12);
+    for (int s = 0; s < strokes; ++s) {
+        const wind::ToolType tool = rng.Pick(std::vector<wind::ToolType>{
+            wind::ToolType::Pen, wind::ToolType::Highlighter, wind::ToolType::Line, wind::ToolType::Arrow,
+            wind::ToolType::Rectangle, wind::ToolType::Ellipse });
+        engine.SetTool(tool);
+        engine.SetColorIndex(rng.Int(0, 5));
+        engine.SetBrushSize(static_cast<wind::BrushSize>(rng.Int(0, 2)));
+        D2D1_POINT_2F p = D2D1::Point2F(rng.Float(40.0f, kW - 40.0f), rng.Float(40.0f, kH - 40.0f));
+        engine.BeginStroke(p, false, rng.Float(0.1f, 1.0f));
+        for (int i = rng.Int(1, 40); i > 0; --i) {
+            p.x = std::clamp(p.x + rng.Float(-25.0f, 25.0f), 0.0f, static_cast<float>(kW));
+            p.y = std::clamp(p.y + rng.Float(-25.0f, 25.0f), 0.0f, static_cast<float>(kH));
+            engine.AddStrokePoint(p, false, rng.Float(0.1f, 1.0f));
+        }
+        engine.EndStroke(p, false, rng.Float(0.1f, 1.0f));
+        engine.FlushToInkTarget(factory, ink.target.Get());
+    }
+    engine.SetTool(wind::ToolType::Lasso);
+    REQUIRE(engine.SelectAll());
+    // Both sides of the comparison start from a full replay, so incremental
+    // joins and region-replay clip fringes cannot mask or fake a difference.
+    engine.ClearDeviceResources();
+    engine.FlushToInkTarget(factory, ink.target.Get());
+
+    const bool clone = rng.Chance(0.5);
+    D2D1_POINT_2F start{};
+    for (int i = 0; i < 400 && !engine.IsPointInSelection(start); ++i) {
+        start = D2D1::Point2F(rng.Float(0.0f, kW), rng.Float(0.0f, kH));
+    }
+    if (!engine.IsPointInSelection(start)) {
+        return true; // a sliver of a selection random probing missed: nothing to drag
+    }
+    const D2D1_POINT_2F end = D2D1::Point2F(start.x + rng.Float(-120.0f, 120.0f), start.y + rng.Float(-90.0f, 90.0f));
+    const D2D1_COLOR_F backdrop = D2D1::ColorF(0.35f, 0.4f, 0.45f, 1.0f);
+    const wind::DirtyUpdate fullFrame{ true, true, {} };
+
+    engine.BeginStroke(start, false, -1.0f, clone);
+    const int steps = rng.Int(2, 8);
+    for (int i = 1; i <= steps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(steps);
+        engine.AddStrokePoint(D2D1::Point2F(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t), false);
+        REQUIRE(ComposeFrame(factory, engine, ink, during, engine.FlushToInkTarget(factory, ink.target.Get()),
+                             backdrop));
+        if (rng.Chance(0.15)) {
+            engine.ClearDeviceResources(); // device loss mid-drag: the group cache must rebuild
+        }
+    }
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    REQUIRE(ComposeFrame(factory, engine, ink, during, fullFrame, backdrop));
+    engine.EndStroke(end, false);
+    engine.ClearDeviceResources();
+    engine.FlushToInkTarget(factory, ink.target.Get());
+    REQUIRE(ComposeFrame(factory, engine, ink, after, fullFrame, backdrop));
+
+    std::vector<uint8_t> a;
+    std::vector<uint8_t> b;
+    REQUIRE(ReadPixels(during, kW, kH, a));
+    REQUIRE(ReadPixels(after, kW, kH, b));
+    // Measured, cached and direct group drawing alike: mostly 0-2. A stroke
+    // drawn through a translation and the same stroke with translated points
+    // can snap a few edge pixels differently (rarely up to ~40/255 on a few
+    // px). Ink dropped across the canvas edge is clipped by the ink target
+    // there, re-rasterizing its fringe within ~2 px of that edge (the effect
+    // WithinClipFringeTolerance() describes), while the cached group was
+    // rendered unclipped. A missing, doubled or misplaced stroke differs on
+    // hundreds of pixels.
+    constexpr UINT kEdgeFringe = 3;
+    size_t differing = 0;
+    int interiorDelta = 0;
+    for (size_t i = 0; i + 3 < a.size(); i += 4) {
+        int m = 0;
+        for (size_t c = 0; c < 4; ++c) {
+            m = std::max(m, std::abs(static_cast<int>(a[i + c]) - static_cast<int>(b[i + c])));
+        }
+        const UINT x = static_cast<UINT>((i / 4) % kW);
+        const UINT y = static_cast<UINT>((i / 4) / kW);
+        const bool nearEdge = x < kEdgeFringe || y < kEdgeFringe || x >= kW - kEdgeFringe || y >= kH - kEdgeFringe;
+        differing += (m > 2) ? 1u : 0u;
+        interiorDelta = nearEdge ? interiorDelta : std::max(interiorDelta, m);
+    }
+    stats.checks += 1;
+    stats.worstDelta = std::max(stats.worstDelta, interiorDelta);
+    stats.worstPixels = std::max(stats.worstPixels, differing);
+    const bool ok = interiorDelta <= 64 && differing <= 16;
+    if (!ok) {
+        std::fprintf(stderr, "  %s drag overlay != dropped result (%zu px differ, max delta %d off the edge)\n",
+                     clone ? "clone" : "move", differing, interiorDelta);
+    }
+    engine.ClearDeviceResources();
+    return CHECK(ok);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1259,6 +1585,22 @@ int main(int argc, char** argv)
         std::printf("[ RUN  ] Whole-stroke erase benchmark\n");
         std::fflush(stdout);
         ok = BenchmarkErase(graphics, rng);
+    }
+    if (ok) {
+        std::printf("[ RUN  ] Lasso drag overlay parity (cached group == dropped result)\n");
+        std::fflush(stdout);
+        ParityStats parity;
+        for (int r = 0; ok && r < std::max(8, rounds); ++r) {
+            ok = CheckDragOverlayParity(graphics, rng, r, parity);
+        }
+        g_round = -1;
+        std::printf("         %zu drags (worst: %zu px, max delta %d off the canvas edge)\n", parity.checks,
+                    parity.worstPixels, parity.worstDelta);
+    }
+    if (ok) {
+        std::printf("[ RUN  ] Lasso loop / group drag frame cost\n");
+        std::fflush(stdout);
+        ok = BenchmarkLassoAndDrag(graphics, rng);
     }
     graphics.Shutdown();
 
