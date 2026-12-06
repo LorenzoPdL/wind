@@ -92,6 +92,44 @@ inline bool IsDeviceLostHr(HRESULT hr)
     }
 }
 
+// Opt out of Windows EcoQoS execution-speed throttling so waking from idle
+// (hidden foreground window + GetMessageW sleep) does not schedule the UI or
+// low-level input hook threads onto throttled cores or reduced quanta.
+inline void DisableProcessPowerThrottling() noexcept
+{
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+}
+
+inline void DisableThreadPowerThrottling() noexcept
+{
+    THREAD_POWER_THROTTLING_STATE state{};
+    state.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &state, sizeof(state));
+}
+
+inline int64_t NowQpc() noexcept
+{
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline double QpcTicksToMs(int64_t deltaTicks) noexcept
+{
+    static const double kMsPerTick = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    return static_cast<double>(deltaTicks) * kMsPerTick;
+}
+
 // ----------------------------------------------------------------------------
 // Move-only RAII wrapper for Win32 handle types.
 // Traits supply: Type, Invalid(), IsValid(Type), Close(Type).

@@ -106,6 +106,7 @@ void MouseBindingHook::ThreadMain(HINSTANCE hInstance, HANDLE readyEvent)
 {
     // Every mouse event in the system waits on this thread: never let normal
     // priority work delay it.
+    DisableThreadPowerThrottling();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     // Create the message queue before publishing the id, so Stop()'s WM_QUIT

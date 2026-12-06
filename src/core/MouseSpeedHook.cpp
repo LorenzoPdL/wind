@@ -102,6 +102,7 @@ void MouseSpeedHook::Disable() {
 
 void MouseSpeedHook::ThreadMain(HINSTANCE hInstance, HANDLE readyEvent) {
     // Keep cursor scaling responsive even when the UI/GPU thread is busy.
+    DisableThreadPowerThrottling();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     // Force creation of this thread's message queue before signalling ready so

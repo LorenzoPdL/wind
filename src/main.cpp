@@ -9,6 +9,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         // ERROR_ACCESS_DENIED means awareness was already set (e.g. by a manifest).
         wind::DebugLogHr(L"SetProcessDpiAwarenessContext(PMv2)", HRESULT_FROM_WIN32(GetLastError()));
     }
+    wind::DisableProcessPowerThrottling();
+    wind::DisableThreadPowerThrottling();
 
     HANDLE mutexHandle = CreateMutexW(nullptr, FALSE, L"Local\\WindFreezeDrawOverlay_SingleInstance");
     const DWORD mutexError = GetLastError();
@@ -36,8 +38,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         //   via PeekMessageW and presents at most once per VSync / frame-latency signal.
         MSG msg{};
         bool running = true;
+        double accumulatedWaitMs = 0.0;
         while (running) {
             if (!app.HasPendingCanvasRender()) {
+                accumulatedWaitMs = 0.0;
                 const BOOL result = GetMessageW(&msg, nullptr, 0, 0);
                 if (result == 0) {
                     exitCode = static_cast<int>(msg.wParam);
@@ -73,7 +77,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
                         }
                         if (HANDLE waitable = app.GetFrameLatencyWaitableObject();
                             waitable != nullptr && WaitForSingleObject(waitable, 0) == WAIT_OBJECT_0) {
-                            app.FlushPendingCanvasRender(true, true);
+                            app.FlushPendingCanvasRender(true, true, accumulatedWaitMs, false);
+                            accumulatedWaitMs = 0.0;
                         }
                     }
                 }
@@ -83,24 +88,29 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
             }
 
             if (app.HasLatencyTokenHeld()) {
-                app.FlushPendingCanvasRender(true, true);
+                app.FlushPendingCanvasRender(true, true, accumulatedWaitMs, false);
+                accumulatedWaitMs = 0.0;
             } else if (HANDLE waitable = app.GetFrameLatencyWaitableObject(); waitable != nullptr) {
                 // Sized cleanly above one 60 Hz refresh (~16.7 ms) so 60-75 Hz displays
                 // never spuriously time out between vblanks.
                 constexpr DWORD kFrameLatencySafetyTimeoutMs = 34;
+                const int64_t waitStartQpc = wind::NowQpc();
                 const DWORD waitResult = MsgWaitForMultipleObjectsEx(
                     1, &waitable, kFrameLatencySafetyTimeoutMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                accumulatedWaitMs += wind::QpcTicksToMs(wind::NowQpc() - waitStartQpc);
                 if (waitResult == WAIT_OBJECT_0 + 1) {
                     // More high-polling-rate input arrived before VSync; drain it first.
                     continue;
                 }
                 if (waitResult == WAIT_OBJECT_0) {
-                    app.FlushPendingCanvasRender(true, true);
+                    app.FlushPendingCanvasRender(true, true, accumulatedWaitMs, false);
                 } else {
-                    app.FlushPendingCanvasRender(false, false);
+                    app.FlushPendingCanvasRender(false, false, accumulatedWaitMs, waitResult == WAIT_TIMEOUT);
                 }
+                accumulatedWaitMs = 0.0;
             } else {
-                app.FlushPendingCanvasRender(false, false);
+                app.FlushPendingCanvasRender(false, false, accumulatedWaitMs, false);
+                accumulatedWaitMs = 0.0;
             }
         }
 

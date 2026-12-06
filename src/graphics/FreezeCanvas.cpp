@@ -27,6 +27,20 @@ constexpr wchar_t kKeyboardTitle[] = L"Wind Freeze Canvas Keyboard";
 // frame. Presents are rare one-shots, so this never throttles a loop.
 constexpr DWORD kFrameLatencyWaitMs = 100;
 
+// Stillness threshold before a hover move issues a single non-blocking 1x1
+// wake-up present to spin up DWM / GPU clocks / VRR before the click arrives.
+constexpr double kHoverWakeIdleMs = 150.0;
+constexpr size_t kMaxFrameTraceRecords = 8192;
+
+bool IsFrameTraceEnvEnabled() noexcept {
+    wchar_t buf[16]{};
+    const DWORD n = GetEnvironmentVariableW(L"WIND_FRAME_TRACE", buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) {
+        return false;
+    }
+    return _wcsicmp(buf, L"1") == 0 || _wcsicmp(buf, L"true") == 0;
+}
+
 // ---- Activation glow -------------------------------------------------------
 // One-shot timer that frees the glow's DComp resources once its animation has
 // finished (animation length + a short margin).
@@ -408,11 +422,15 @@ bool FreezeCanvas::Activate(const MonitorInfo& monitor, CapturedFrame&& frame) {
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/false);
     scaledCursorHandoffPending_ = false;
+    hasMouseMoveBaseline_ = false;
+    mouseMoveBaselineMatched_ = false;
+    lastClipCheckTick_ = 0;
     ReleaseFullscreenResources();
     absolutePointerSeen_ = false;
     swallowedButtonUps_ = 0;
 
     const auto fail = [this]() {
+        SetFrozenThreadPriority(false);
         ShowWindow(hwnd_, SW_HIDE);
         ReleaseFullscreenResources();
         graphics_->TrimMemory();
@@ -459,6 +477,9 @@ bool FreezeCanvas::Activate(const MonitorInfo& monitor, CapturedFrame&& frame) {
 
     active_ = true;
     trackingMouse_ = false;
+    lastInputQpc_ = NowQpc();
+    SetFrozenThreadPriority(true);
+    StartFrameTrace();
 
     // Show and raise WITHOUT activating, then give keyboard focus to the hidden
     // keyboard window. Measured on a 240 Hz FreeSync panel (48-240 Hz range,
@@ -499,12 +520,17 @@ bool FreezeCanvas::Activate(const MonitorInfo& monitor, CapturedFrame&& frame) {
 }
 
 void FreezeCanvas::Deactivate() {
+    SetFrozenThreadPriority(false);
+    DumpFrameTrace();
     // Uninstall any always-on mouse speed hook and restore native cursor/pen
     // state before the canvas disappears.
     ResetPenState(/*cancelStroke=*/true);
     speedHook_.Disable();
     EndScaledCursor(/*warpCursor=*/true);
     scaledCursorHandoffPending_ = false;
+    hasMouseMoveBaseline_ = false;
+    mouseMoveBaselineMatched_ = false;
+    lastClipCheckTick_ = 0;
     swallowedButtonUps_ = 0;
     if (hwnd_ && GetCapture() == hwnd_) {
         ReleaseCapture();
@@ -1210,11 +1236,15 @@ void FreezeCanvas::ReleaseFullscreenResources() {
     frameLatencyWaitable_.Reset();
     swapChain_.Reset();
     frozenFrame_.Reset();
+    traceGpuQuery_.Reset();
+    traceGpuQueryPending_ = false;
 
     width_ = 0;
     height_ = 0;
     presentCount_ = 0;
     latencyTokenHeld_ = false;
+    lastInputQpc_ = 0;
+    lastPresentQpc_ = 0;
 }
 
 bool FreezeCanvas::IsActive() const {
@@ -1587,7 +1617,10 @@ bool FreezeCanvas::HasLatencyTokenHeld() const noexcept {
     return latencyTokenHeld_;
 }
 
-bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency, bool waitForLatency) {
+bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency,
+                                      bool waitForLatency,
+                                      double waitMs,
+                                      bool waitTimedOut) {
     if (alreadyWaitedForLatency) {
         latencyTokenHeld_ = true;
     }
@@ -1596,8 +1629,14 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency, bool waitFor
     }
     const ToolState prev = strokeEngine_.GetState();
 
+    const int64_t flushStartQpc = frameTraceEnabled_ ? NowQpc() : 0;
     const DirtyUpdate update =
         strokeEngine_.FlushToInkTarget(graphics_->GetD2DFactory(), inkTarget_.Get());
+    if (frameTraceEnabled_) {
+        tracePendingWaitMs_ = waitMs;
+        tracePendingWaitTimedOut_ = waitTimedOut;
+        tracePendingFlushMs_ = QpcTicksToMs(NowQpc() - flushStartQpc);
+    }
 
     bool ok = true;
     if (update.needsRender) {
@@ -1613,6 +1652,11 @@ bool FreezeCanvas::FlushPendingRender(bool alreadyWaitedForLatency, bool waitFor
                 ok = PresentInternal(&clamped, waitForLatency);
             }
         }
+    }
+    if (frameTraceEnabled_) {
+        tracePendingWaitMs_ = 0.0;
+        tracePendingWaitTimedOut_ = false;
+        tracePendingFlushMs_ = 0.0;
     }
 
     const ToolState& now = strokeEngine_.GetState();
@@ -1672,7 +1716,7 @@ bool FreezeCanvas::WaitForFrameLatency() const {
     return WaitForSingleObjectEx(waitable, kFrameLatencyWaitMs, FALSE) == WAIT_OBJECT_0;
 }
 
-bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
+bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency, bool isWakePresent) {
     if (!swapChain_ || !swapChainBitmap_) {
         return false;
     }
@@ -1681,6 +1725,29 @@ bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
         latencyTokenHeld_ = WaitForFrameLatency();
     }
 
+    double prevGpuDoneMs = -1.0;
+    ID3D11DeviceContext* traceD3dCtx = nullptr;
+    if (frameTraceEnabled_ && traceGpuQuery_ && graphics_ && graphics_->GetD3DDevice() && graphics_->GetD3DContext()) {
+        ComPtr<ID3D11Device> queryDevice;
+        traceGpuQuery_->GetDevice(&queryDevice);
+        if (queryDevice.Get() == graphics_->GetD3DDevice()) {
+            traceD3dCtx = graphics_->GetD3DContext();
+            if (traceGpuQueryPending_) {
+                BOOL completed = FALSE;
+                if (traceD3dCtx->GetData(traceGpuQuery_.Get(), &completed, sizeof(completed),
+                                         D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    completed) {
+                    prevGpuDoneMs = QpcTicksToMs(NowQpc() - traceGpuQueryIssueQpc_);
+                    traceGpuQueryPending_ = false;
+                }
+            }
+        } else {
+            traceGpuQuery_.Reset();
+            traceGpuQueryPending_ = false;
+        }
+    }
+
+    const int64_t renderStartQpc = frameTraceEnabled_ ? NowQpc() : 0;
     D2D1_RECT_F clip{};
     if (dirtyRect) {
         clip = D2D1::RectF(static_cast<float>(dirtyRect->left), static_cast<float>(dirtyRect->top),
@@ -1688,6 +1755,13 @@ bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
     }
     if (!RenderLayers(dirtyRect ? &clip : nullptr)) {
         return false;
+    }
+    const int64_t presentStartQpc = frameTraceEnabled_ ? NowQpc() : 0;
+    if (traceD3dCtx && traceGpuQuery_ && !traceGpuQueryPending_) {
+        // Issue before Present so Present flushes the event query with this frame.
+        traceD3dCtx->End(traceGpuQuery_.Get());
+        traceGpuQueryIssueQpc_ = presentStartQpc;
+        traceGpuQueryPending_ = true;
     }
 
     // Present consumes our held frame-latency semaphore token.
@@ -1714,8 +1788,205 @@ bool FreezeCanvas::PresentInternal(const RECT* dirtyRect, bool waitForLatency) {
         }
         return false;
     }
+    const int64_t presentEndQpc = NowQpc();
+    const double idleGapMs = (lastPresentQpc_ != 0) ? QpcTicksToMs(presentEndQpc - lastPresentQpc_) : 0.0;
+    lastPresentQpc_ = presentEndQpc;
     ++presentCount_;
+
+    if (frameTraceEnabled_) {
+        if (!frameTrace_.empty()) {
+            FrameTraceRecord rec{};
+            rec.presentIdx = presentCount_;
+            rec.idleGapMs = idleGapMs;
+            if (traceHasPendingInput_) {
+                rec.firstQueueMs = traceFirstInputQueueMs_;
+                rec.inputAgeMs = QpcTicksToMs(presentEndQpc - traceFirstInputQpc_);
+                traceHasPendingInput_ = false;
+            }
+            rec.waitMs = tracePendingWaitMs_;
+            rec.waitTimedOut = tracePendingWaitTimedOut_;
+            rec.flushMs = tracePendingFlushMs_;
+            rec.renderMs = QpcTicksToMs(presentStartQpc - renderStartQpc);
+            rec.presentMs = QpcTicksToMs(presentEndQpc - presentStartQpc);
+            rec.gpuDoneMs = prevGpuDoneMs;
+            rec.dirtyW = dirtyRect ? (dirtyRect->right - dirtyRect->left) : static_cast<LONG>(width_);
+            rec.dirtyH = dirtyRect ? (dirtyRect->bottom - dirtyRect->top) : static_cast<LONG>(height_);
+            rec.fullRedraw = (dirtyRect == nullptr);
+            rec.wakePresent = isWakePresent;
+
+            DWM_TIMING_INFO timing{};
+            timing.cbSize = sizeof(timing);
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing))) {
+                rec.dwmRefreshMs = QpcTicksToMs(static_cast<int64_t>(timing.qpcRefreshPeriod));
+                if (tracePrevDwmValid_) {
+                    rec.dwmDeltaRefresh = static_cast<int64_t>(timing.cRefresh - tracePrevDwmRefresh_);
+                    rec.dwmDeltaFrame = static_cast<int64_t>(timing.cFrame - tracePrevDwmFrame_);
+                }
+                tracePrevDwmRefresh_ = timing.cRefresh;
+                tracePrevDwmFrame_ = timing.cFrame;
+                tracePrevDwmValid_ = true;
+            }
+            DXGI_FRAME_STATISTICS stats{};
+            if (SUCCEEDED(swapChain_->GetFrameStatistics(&stats))) {
+                rec.dxgiSyncRefresh = stats.SyncRefreshCount;
+                rec.dxgiPresentCount = stats.PresentCount;
+            }
+            frameTrace_[traceWriteIndex_] = rec;
+            traceWriteIndex_ = (traceWriteIndex_ + 1) % frameTrace_.size();
+            if (traceCount_ < frameTrace_.size()) {
+                ++traceCount_;
+            }
+        }
+        tracePendingWaitMs_ = 0.0;
+        tracePendingWaitTimedOut_ = false;
+        tracePendingFlushMs_ = 0.0;
+    }
     return true;
+}
+
+void FreezeCanvas::SetFrozenThreadPriority(bool elevated) noexcept {
+    if (elevated == boostedThreadPriority_) {
+        return;
+    }
+    SetThreadPriority(GetCurrentThread(), elevated ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+    boostedThreadPriority_ = elevated;
+}
+
+void FreezeCanvas::NoteRealInput(bool markPendingForTrace) noexcept {
+    const int64_t now = NowQpc();
+    lastInputQpc_ = now;
+    if (frameTraceEnabled_ && markPendingForTrace && !traceHasPendingInput_) {
+        const int32_t qMs = static_cast<int32_t>(GetTickCount() - static_cast<DWORD>(GetMessageTime()));
+        traceFirstInputQueueMs_ = (qMs > 0 && qMs < 10000) ? static_cast<double>(qMs) : 0.0;
+        traceFirstInputQpc_ = now;
+        traceHasPendingInput_ = true;
+    }
+}
+
+bool FreezeCanvas::IsDisplayIdleForHoverWake() const noexcept {
+    if (!active_ || presentCount_ == 0 || lastInputQpc_ == 0 || lastPresentQpc_ == 0 ||
+        strokeEngine_.IsDrawing() || InSendMessage()) {
+        return false;
+    }
+    const int64_t now = NowQpc();
+    return QpcTicksToMs(now - lastInputQpc_) >= kHoverWakeIdleMs &&
+           QpcTicksToMs(now - lastPresentQpc_) >= kHoverWakeIdleMs;
+}
+
+void FreezeCanvas::MaybeWakeDisplayOnHover(bool wasIdle) {
+    // Runs AFTER UpdateCursor() so any real hover update (eraser ring, snap
+    // indicator) wakes the display itself without wasting the latency token on
+    // a dummy 1x1 wake present.
+    if (!wasIdle || !active_ || !swapChain_ || !swapChainBitmap_ || presentCount_ == 0 || width_ == 0 ||
+        height_ == 0 || strokeEngine_.IsDrawing() || strokeEngine_.HasPendingUpdate()) {
+        return;
+    }
+    if (!latencyTokenHeld_) {
+        const HANDLE waitable = frameLatencyWaitable_.Get();
+        if (!waitable || WaitForSingleObject(waitable, 0) != WAIT_OBJECT_0) {
+            return; // never block a hover message
+        }
+        latencyTokenHeld_ = true;
+    }
+    const RECT onePx{ 0, 0, 1, 1 };
+    PresentInternal(&onePx, /*waitForLatency=*/false, /*isWakePresent=*/true);
+}
+
+void FreezeCanvas::StartFrameTrace() {
+    frameTraceEnabled_ = IsFrameTraceEnvEnabled();
+    frameTrace_.clear();
+    traceWriteIndex_ = 0;
+    traceCount_ = 0;
+    traceHasPendingInput_ = false;
+    tracePendingWaitMs_ = 0.0;
+    tracePendingWaitTimedOut_ = false;
+    tracePendingFlushMs_ = 0.0;
+    tracePrevDwmValid_ = false;
+    traceGpuQuery_.Reset();
+    traceGpuQueryPending_ = false;
+    traceAdapterAscii_.clear();
+    traceOutputMatched_ = false;
+    if (!frameTraceEnabled_) {
+        return;
+    }
+    frameTrace_.resize(kMaxFrameTraceRecords);
+    if (graphics_ && graphics_->GetD3DDevice()) {
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_EVENT;
+        (void)graphics_->GetD3DDevice()->CreateQuery(&qd, &traceGpuQuery_);
+
+        ComPtr<IDXGIDevice> dxgiDevice;
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(graphics_->GetD3DDevice()->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) &&
+            SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter) {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                for (const wchar_t ch : desc.Description) {
+                    if (ch == L'\0') {
+                        break;
+                    }
+                    traceAdapterAscii_.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?');
+                }
+            }
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(i, &output) == DXGI_ERROR_NOT_FOUND || !output) {
+                    break;
+                }
+                DXGI_OUTPUT_DESC outDesc{};
+                if (SUCCEEDED(output->GetDesc(&outDesc)) && outDesc.Monitor == activeMonitor_.handle) {
+                    traceOutputMatched_ = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void FreezeCanvas::DumpFrameTrace() {
+    if (!frameTraceEnabled_) {
+        return;
+    }
+    frameTraceEnabled_ = false;
+    if (traceCount_ == 0 || frameTrace_.empty()) {
+        frameTrace_.clear();
+        traceWriteIndex_ = 0;
+        traceCount_ = 0;
+        return;
+    }
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, tempDir);
+    if (len == 0 || len >= MAX_PATH) {
+        frameTrace_.clear();
+        traceWriteIndex_ = 0;
+        traceCount_ = 0;
+        return;
+    }
+    const std::wstring path = std::wstring(tempDir) + L"wind_frame_trace.csv";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"w") == 0 && f != nullptr) {
+        std::fprintf(f, "# adapter=%s outputMatched=%d width=%u height=%u\n",
+                     traceAdapterAscii_.c_str(), traceOutputMatched_ ? 1 : 0, width_, height_);
+        std::fprintf(f,
+                     "presentIdx,idleGapMs,firstQueueMs,inputAgeMs,waitMs,waitTimedOut,flushMs,renderMs,"
+                     "presentMs,gpuDoneMs,dwmRefreshMs,dwmDeltaRefresh,dwmDeltaFrame,dxgiSyncRefresh,"
+                     "dxgiPresentCount,dirtyW,dirtyH,fullRedraw,wakePresent\n");
+        const size_t start = (traceCount_ == frameTrace_.size()) ? traceWriteIndex_ : 0;
+        for (size_t i = 0; i < traceCount_; ++i) {
+            const FrameTraceRecord& r = frameTrace_[(start + i) % frameTrace_.size()];
+            std::fprintf(f,
+                         "%llu,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%lld,%lld,%u,%u,%ld,%ld,%d,%d\n",
+                         static_cast<unsigned long long>(r.presentIdx), r.idleGapMs, r.firstQueueMs, r.inputAgeMs,
+                         r.waitMs, r.waitTimedOut ? 1 : 0, r.flushMs, r.renderMs, r.presentMs, r.gpuDoneMs,
+                         r.dwmRefreshMs, static_cast<long long>(r.dwmDeltaRefresh),
+                         static_cast<long long>(r.dwmDeltaFrame), r.dxgiSyncRefresh, r.dxgiPresentCount,
+                         r.dirtyW, r.dirtyH, r.fullRedraw ? 1 : 0, r.wakePresent ? 1 : 0);
+        }
+        std::fclose(f);
+    }
+    frameTrace_.clear();
+    traceWriteIndex_ = 0;
+    traceCount_ = 0;
 }
 
 bool FreezeCanvas::RenderLayers(const D2D1_RECT_F* clipRect) {
@@ -1753,7 +2024,7 @@ bool FreezeCanvas::RenderLayers(const D2D1_RECT_F* clipRect) {
 
     // Live overlay: active highlighter / shape preview / eraser cursor ring.
     if (graphics_ && graphics_->GetD2DFactory()) {
-        strokeEngine_.RenderLiveOverlay(graphics_->GetD2DFactory(), context);
+        strokeEngine_.RenderLiveOverlay(graphics_->GetD2DFactory(), context, clipRect);
     }
 
     if (clipRect) {
@@ -1799,6 +2070,87 @@ void FreezeCanvas::EnsureMouseTracking() {
             trackingMouse_ = true;
         }
     }
+}
+
+void FreezeCanvas::ReplayMouseMoveHistory(POINT screenPt, DWORD msgTime, bool shiftHeld, bool altHeld) {
+    // Recover intermediate mouse samples coalesced by Win32 into a single
+    // WM_MOUSEMOVE between frames (mirroring GetPointerPenInfoHistory for pen).
+    MOUSEMOVEPOINT query{};
+    query.x = screenPt.x & 0xFFFF;
+    query.y = screenPt.y & 0xFFFF;
+    query.time = msgTime;
+
+    std::array<MOUSEMOVEPOINT, 64> history{};
+    int count = GetMouseMovePointsEx(sizeof(MOUSEMOVEPOINT), &query, history.data(),
+                                     static_cast<int>(history.size()), GMMP_USE_DISPLAY_POINTS);
+    if (count <= 0 && msgTime != 0) {
+        // Retry matching on coordinates only if the message timestamp differed
+        // from the ring-buffer timestamp; time bounds below still guard replay.
+        query.time = 0;
+        count = GetMouseMovePointsEx(sizeof(MOUSEMOVEPOINT), &query, history.data(),
+                                     static_cast<int>(history.size()), GMMP_USE_DISPLAY_POINTS);
+    }
+    if (count <= 0) {
+        lastMouseMoveTime_ = msgTime;
+        lastMouseMoveScreenPt_ = screenPt;
+        mouseMoveBaselineMatched_ = false;
+        return;
+    }
+
+    const auto decodePoint = [](const MOUSEMOVEPOINT& mp) noexcept -> POINT {
+        int x = mp.x;
+        int y = mp.y;
+        if (x > 32767) {
+            x -= 65536;
+        }
+        if (y > 32767) {
+            y -= 65536;
+        }
+        return POINT{ x, y };
+    };
+
+    // history[0] is newest (matching screenPt); scan backwards to the last
+    // processed sample or stroke start, stopping before any pre-click hover.
+    // When the previous lookup missed the ring buffer (mouseMoveBaselineMatched_
+    // is false), stop at t <= lastMouseMoveTime_ so earlier points from that
+    // same millisecond are never replayed out of order.
+    int stop = 0;
+    for (int i = 0; i < count; ++i) {
+        const DWORD t = history[static_cast<size_t>(i)].time;
+        const POINT p = decodePoint(history[static_cast<size_t>(i)]);
+        if (static_cast<int32_t>(t - mouseStrokeStartTime_) <= 0) {
+            break;
+        }
+        const int32_t dt = static_cast<int32_t>(t - lastMouseMoveTime_);
+        if (mouseMoveBaselineMatched_ ? (dt < 0) : (dt <= 0)) {
+            break;
+        }
+        if (dt == 0 && p.x == lastMouseMoveScreenPt_.x && p.y == lastMouseMoveScreenPt_.y) {
+            break;
+        }
+        stop = i + 1;
+    }
+
+    // Replay strictly intermediate points (oldest -> newest); caller feeds the
+    // authoritative WM_MOUSEMOVE lParam point immediately afterwards.
+    constexpr DWORD kPenOrTouchMask = 0xFFFFFF00u;
+    constexpr DWORD kPenOrTouchSig = 0xFF515700u;
+    for (int i = stop - 1; i >= 1; --i) {
+        const MOUSEMOVEPOINT& entry = history[static_cast<size_t>(i)];
+        if ((static_cast<DWORD>(entry.dwExtraInfo) & kPenOrTouchMask) == kPenOrTouchSig) {
+            continue;
+        }
+        POINT clientPt = decodePoint(entry);
+        if (ScreenToClient(hwnd_, &clientPt)) {
+            strokeEngine_.AddStrokePoint(
+                D2D1::Point2F(static_cast<float>(clientPt.x), static_cast<float>(clientPt.y)),
+                shiftHeld, -1.0f, altHeld);
+        }
+    }
+
+    lastMouseMoveTime_ = history[0].time;
+    lastMouseMoveScreenPt_ = decodePoint(history[0]);
+    mouseMoveBaselineMatched_ = true;
 }
 
 D2D1_POINT_2F FreezeCanvas::PointerToCanvasPoint(const POINTER_INFO& info) {
@@ -2049,6 +2401,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         }
         UpdatePenInvertedState(penInfo);
         activePenId_ = pointerId;
+        NoteRealInput(/*markPendingForTrace=*/true);
         const D2D1_POINT_2F pt = PointerToCanvasPoint(penInfo.pointerInfo);
         const float pressure = ExtractPenPressure(penInfo);
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2097,6 +2450,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
         }
 
         if (activePenId_ == pointerId && strokeEngine_.IsDrawing()) {
+            NoteRealInput(/*markPendingForTrace=*/true);
             const bool inContact = (penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
             const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -2136,6 +2490,8 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
                 strokeEngine_.AddStrokePoint(pt, shiftHeld, ExtractPenPressure(penInfo), altHeld);
             }
         } else {
+            const bool wasIdle = IsDisplayIdleForHoverWake();
+            NoteRealInput(/*markPendingForTrace=*/false);
             if (scaledCursorActive_ && !strokeEngine_.IsDrawing()) {
                 // Scaled mouse hover (raw-input fallback) must not keep a
                 // stale software cursor while the pen positions absolutely.
@@ -2146,6 +2502,7 @@ bool FreezeCanvas::HandlePointerMessage(UINT msg, WPARAM wParam) {
             const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
             lastPointerPos_ = pt;
             strokeEngine_.UpdateCursor(pt, true, altHeld);
+            MaybeWakeDisplayOnHover(wasIdle);
         }
         return true;
     }
@@ -2277,6 +2634,7 @@ bool FreezeCanvas::BeginScaledCursor(D2D1_POINT_2F startPt) {
     // Pin the hidden hardware cursor under the software cursor so it cannot
     // drift on its own; HandleRawInput moves the pin along with every delta.
     clipRect_ = RECT{};
+    lastClipCheckTick_ = 0;
     PinHiddenCursor();
     UpdateEraserCursorAndOverlay();
     RequestCursorRefresh();
@@ -2309,6 +2667,7 @@ void FreezeCanvas::EndScaledCursor(bool warpCursor) {
 
     ClipCursor(nullptr); // always: a stuck clip would trap the user's mouse
     clipRect_ = RECT{};
+    lastClipCheckTick_ = 0;
     strokeEngine_.SetVirtualCursor(virtualPos_, false);
 
     if (warpCursor && hwnd_) {
@@ -2415,10 +2774,15 @@ void FreezeCanvas::HandleRawInput(HRAWINPUT input) {
     absolutePointerSeen_ = false;
 
     // Windows drops the clip on desktop switches (UAC, Ctrl+Alt+Del) or when
-    // another app clips; re-pin so the hidden cursor never wanders off.
-    RECT currentClip{};
-    if (GetClipCursor(&currentClip) && !EqualRect(&currentClip, &clipRect_)) {
-        clipRect_ = RECT{}; // PinHiddenCursor() below re-applies it
+    // another app clips; re-pin periodically without paying a win32k syscall
+    // on every 1-8 kHz raw mouse packet.
+    const ULONGLONG nowTick = GetTickCount64();
+    if (nowTick - lastClipCheckTick_ >= 50u) {
+        lastClipCheckTick_ = nowTick;
+        RECT currentClip{};
+        if (GetClipCursor(&currentClip) && !EqualRect(&currentClip, &clipRect_)) {
+            clipRect_ = RECT{}; // PinHiddenCursor() below re-applies it
+        }
     }
 
     const RECT& bounds = activeMonitor_.bounds;
@@ -2464,6 +2828,7 @@ void FreezeCanvas::HandleRawInput(HRAWINPUT input) {
     }
 
     PinHiddenCursor();
+    NoteRealInput(/*markPendingForTrace=*/drawing);
     strokeEngine_.SetVirtualCursor(virtualPos_, true);
     const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (drawing) {
@@ -2829,6 +3194,10 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         }
         if (active_) {
+            const DWORD downTime = static_cast<DWORD>(GetMessageTime());
+            if (!InSendMessage()) {
+                NoteRealInput(/*markPendingForTrace=*/true);
+            }
             if (const PointerDownCallback onLeftDown = onLeftDown_) {
                 onLeftDown();
             }
@@ -2849,16 +3218,42 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 // Scaled hover (or a stale drag from a lost button-up): the
                 // click lands at the software cursor (the hidden OS cursor is
                 // pinned under it), so the stroke starts there with zero jump.
+                hasMouseMoveBaseline_ = false;
+                mouseMoveBaselineMatched_ = false;
                 lastPointerPos_ = virtualPos_;
                 strokeEngine_.BeginStroke(virtualPos_, shiftHeld, -1.0f, altHeld);
             } else {
-                lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
-                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+                const int clientX = GET_X_LPARAM(lParam);
+                const int clientY = GET_Y_LPARAM(lParam);
+                lastPointerPos_ = D2D1::Point2F(static_cast<float>(clientX), static_cast<float>(clientY));
                 strokeEngine_.BeginStroke(lastPointerPos_, shiftHeld, -1.0f, altHeld);
+                const ToolType activeTool = strokeEngine_.GetState().tool;
+                const bool wantsHistory =
+                    activeTool == ToolType::Pen || activeTool == ToolType::Highlighter ||
+                    (activeTool == ToolType::Eraser && !config_.eraserWholeStroke) ||
+                    (activeTool == ToolType::Lasso && strokeEngine_.IsSelecting() &&
+                     !strokeEngine_.IsDraggingSelection() && !strokeEngine_.IsScalingSelection());
                 // 1.00x, pen/touch, or "Always" hook mode keeps the native cursor
                 // and WM_MOUSEMOVE (speedHook_ already scales OS motion).
                 if (IsScaledSensitivity() && !penOrTouch && !speedHook_.IsRunning()) {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                     BeginScaledCursor(lastPointerPos_);
+                } else if (wantsHistory && !penOrTouch && !speedHook_.IsRunning() && !InSendMessage()) {
+                    POINT screenPt{ clientX, clientY };
+                    if (ClientToScreen(hwnd_, &screenPt)) {
+                        mouseStrokeStartTime_ = downTime;
+                        lastMouseMoveTime_ = downTime;
+                        lastMouseMoveScreenPt_ = screenPt;
+                        hasMouseMoveBaseline_ = true;
+                        mouseMoveBaselineMatched_ = false;
+                    } else {
+                        hasMouseMoveBaseline_ = false;
+                        mouseMoveBaselineMatched_ = false;
+                    }
+                } else {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                 }
             }
             EnforceCanvasCursor();
@@ -2910,15 +3305,29 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (active_) {
             if (strokeEngine_.IsDrawing()) {
-                lastPointerPos_ = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
-                                                static_cast<float>(GET_Y_LPARAM(lParam)));
+                if (!InSendMessage()) {
+                    NoteRealInput(/*markPendingForTrace=*/true);
+                }
+                const int clientX = GET_X_LPARAM(lParam);
+                const int clientY = GET_Y_LPARAM(lParam);
                 const bool shiftHeld = (wParam & MK_SHIFT) != 0;
                 const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (hasMouseMoveBaseline_ && !shiftHeld && !speedHook_.IsRunning() && !InSendMessage()) {
+                    POINT screenPt{ clientX, clientY };
+                    if (ClientToScreen(hwnd_, &screenPt)) {
+                        ReplayMouseMoveHistory(screenPt, static_cast<DWORD>(GetMessageTime()), shiftHeld, altHeld);
+                    }
+                }
+                lastPointerPos_ = D2D1::Point2F(static_cast<float>(clientX), static_cast<float>(clientY));
                 strokeEngine_.AddStrokePoint(lastPointerPos_, shiftHeld, -1.0f, altHeld);
                 if (GetCapture() == hwnd_) {
                     EnforceCanvasCursor();
                 }
             } else {
+                const bool wasIdle = IsDisplayIdleForHoverWake();
+                if (!InSendMessage()) {
+                    NoteRealInput(/*markPendingForTrace=*/false);
+                }
                 D2D1_POINT_2F pt = D2D1::Point2F(static_cast<float>(GET_X_LPARAM(lParam)),
                                                  static_cast<float>(GET_Y_LPARAM(lParam)));
                 bool inside = true;
@@ -2936,6 +3345,7 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
                 lastPointerPos_ = pt;
                 strokeEngine_.UpdateCursor(pt, inside, altHeld);
+                MaybeWakeDisplayOnHover(wasIdle);
             }
         }
         return 0;
@@ -2948,6 +3358,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         // Commit the stroke BEFORE ReleaseCapture(), because ReleaseCapture()
         // synchronously dispatches WM_CAPTURECHANGED (which cancels active strokes).
         const bool wasDrawing = active_ && strokeEngine_.IsDrawing();
+        hasMouseMoveBaseline_ = false;
+        mouseMoveBaselineMatched_ = false;
         if (wasDrawing) {
             // With the scaled cursor lParam is the pinned, rounded pixel;
             // the stroke really ends at the sub-pixel software cursor.
@@ -2998,6 +3410,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetCapture() == hwnd_) {
                     ReleaseCapture(); // triggers WM_CAPTURECHANGED -> CancelActiveStroke
                 } else {
+                    hasMouseMoveBaseline_ = false;
+                    mouseMoveBaselineMatched_ = false;
                     strokeEngine_.CancelActiveStroke();
                     NotifyStateChanged();
                     if (strokeEngine_.GetState().tool == ToolType::Lasso) {
@@ -3089,6 +3503,8 @@ LRESULT FreezeCanvas::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CAPTURECHANGED: {
         const bool drawing = active_ && strokeEngine_.IsDrawing();
+        hasMouseMoveBaseline_ = false;
+        mouseMoveBaselineMatched_ = false;
         // A stroke lost its capture: always unclip. Plain scaled hover holds no
         // capture, so it survives our own ReleaseCapture() in WM_LBUTTONUP.
         if (drawing || !active_ || !IsScaledHoverEnabled()) {

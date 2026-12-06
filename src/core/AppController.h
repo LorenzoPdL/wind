@@ -42,7 +42,10 @@ public:
     bool HasPendingCanvasRender() const;
     bool HasLatencyTokenHeld() const;
     HANDLE GetFrameLatencyWaitableObject() const;
-    void FlushPendingCanvasRender(bool alreadyWaitedForLatency, bool waitForLatency = true);
+    void FlushPendingCanvasRender(bool alreadyWaitedForLatency,
+                                  bool waitForLatency = true,
+                                  double waitMs = 0.0,
+                                  bool waitTimedOut = false);
 
     const std::wstring& GetHotkeyLabel() const noexcept { return hotkeyLabel_; }
 

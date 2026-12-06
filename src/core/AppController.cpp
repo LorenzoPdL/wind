@@ -586,10 +586,13 @@ HANDLE AppController::GetFrameLatencyWaitableObject() const
     return canvasInitialized_ ? canvas_.GetFrameLatencyWaitableObject() : nullptr;
 }
 
-void AppController::FlushPendingCanvasRender(bool alreadyWaitedForLatency, bool waitForLatency)
+void AppController::FlushPendingCanvasRender(bool alreadyWaitedForLatency,
+                                             bool waitForLatency,
+                                             double waitMs,
+                                             bool waitTimedOut)
 {
     if (canvasInitialized_) {
-        canvas_.FlushPendingRender(alreadyWaitedForLatency, waitForLatency);
+        canvas_.FlushPendingRender(alreadyWaitedForLatency, waitForLatency, waitMs, waitTimedOut);
     }
 }
 

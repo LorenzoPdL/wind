@@ -137,7 +137,10 @@ public:
     // Batched frame-throttled rendering hooks
     bool HasPendingRender() const noexcept;
     bool HasLatencyTokenHeld() const noexcept;
-    bool FlushPendingRender(bool alreadyWaitedForLatency = false, bool waitForLatency = true);
+    bool FlushPendingRender(bool alreadyWaitedForLatency = false,
+                            bool waitForLatency = true,
+                            double waitMs = 0.0,
+                            bool waitTimedOut = false);
     ID2D1Bitmap1* GetFrozenBitmap() const;
     ID2D1BitmapRenderTarget* GetInkTarget() const;
     HANDLE GetFrameLatencyWaitableObject() const;
@@ -204,10 +207,17 @@ private:
 
     bool WaitForFrameLatency() const;
     bool RenderLayers(const D2D1_RECT_F* clipRect);
-    bool PresentInternal(const RECT* dirtyRect, bool waitForLatency = true);
+    bool PresentInternal(const RECT* dirtyRect, bool waitForLatency = true, bool isWakePresent = false);
+    bool IsDisplayIdleForHoverWake() const noexcept;
+    void MaybeWakeDisplayOnHover(bool wasIdle);
+    void NoteRealInput(bool markPendingForTrace) noexcept;
+    void SetFrozenThreadPriority(bool elevated) noexcept;
+    void StartFrameTrace();
+    void DumpFrameTrace();
     void InvokeDismiss();
     void NotifyStateChanged();
     void EnsureMouseTracking();
+    void ReplayMouseMoveHistory(POINT screenPt, DWORD msgTime, bool shiftHeld, bool altHeld);
 
     // Native Windows Ink (WM_POINTER*) pen support: sub-pixel HiMetric coords,
     // coalesced history, 1024-level pressure, flip-to-erase, barrel button, and
@@ -261,7 +271,15 @@ private:
     bool active_ = false;
     bool trackingMouse_ = false;
     bool latencyTokenHeld_ = false;
+    bool boostedThreadPriority_ = false;
+    int64_t lastInputQpc_ = 0;
+    int64_t lastPresentQpc_ = 0;
     D2D1_POINT_2F lastPointerPos_{};
+    DWORD mouseStrokeStartTime_ = 0;
+    DWORD lastMouseMoveTime_ = 0;
+    POINT lastMouseMoveScreenPt_{};
+    bool hasMouseMoveBaseline_ = false;
+    bool mouseMoveBaselineMatched_ = false;
 
     // Scaled-sensitivity cursor state: dedicated worker-thread WH_MOUSE_LL for
     // "Always" mode, and raw-input software cursor fallback / "While Drawing".
@@ -272,6 +290,7 @@ private:
     D2D1_POINT_2F virtualPos_{}; // canvas physical pixels, sub-pixel precise
     float winSpeedScale_ = 1.0f; // Windows pointer-speed multiplier latched on engage
     RECT clipRect_{};            // 1x1 screen rect under virtualPos_ the hidden OS cursor is clipped to
+    ULONGLONG lastClipCheckTick_ = 0;
     // An absolute pointer (tablet, RDP, VM) was seen: no scaled hover until a
     // relative mouse delta arrives again, so engage / exit never thrashes.
     bool absolutePointerSeen_ = false;
@@ -313,6 +332,47 @@ private:
     ComPtr<IDCompositionColorMatrixEffect> dcompColorEffect_;
     ComPtr<ID2D1Bitmap1> swapChainBitmap_;
     ComPtr<ID2D1BitmapRenderTarget> inkTarget_;
+
+    // Opt-in frame timing trace (enabled only when WIND_FRAME_TRACE=1).
+    struct FrameTraceRecord {
+        uint64_t presentIdx = 0;
+        double idleGapMs = 0.0;
+        double firstQueueMs = 0.0;
+        double inputAgeMs = 0.0;
+        double waitMs = 0.0;
+        double flushMs = 0.0;
+        double renderMs = 0.0;
+        double presentMs = 0.0;
+        double gpuDoneMs = -1.0;
+        double dwmRefreshMs = 0.0;
+        int64_t dwmDeltaRefresh = 0;
+        int64_t dwmDeltaFrame = 0;
+        UINT dxgiSyncRefresh = 0;
+        UINT dxgiPresentCount = 0;
+        LONG dirtyW = 0;
+        LONG dirtyH = 0;
+        bool waitTimedOut = false;
+        bool fullRedraw = false;
+        bool wakePresent = false;
+    };
+    bool frameTraceEnabled_ = false;
+    std::string traceAdapterAscii_;
+    bool traceOutputMatched_ = false;
+    std::vector<FrameTraceRecord> frameTrace_;
+    size_t traceWriteIndex_ = 0;
+    size_t traceCount_ = 0;
+    bool traceHasPendingInput_ = false;
+    int64_t traceFirstInputQpc_ = 0;
+    double traceFirstInputQueueMs_ = 0.0;
+    double tracePendingWaitMs_ = 0.0;
+    bool tracePendingWaitTimedOut_ = false;
+    double tracePendingFlushMs_ = 0.0;
+    uint64_t tracePrevDwmRefresh_ = 0;
+    uint64_t tracePrevDwmFrame_ = 0;
+    bool tracePrevDwmValid_ = false;
+    ComPtr<ID3D11Query> traceGpuQuery_;
+    int64_t traceGpuQueryIssueQpc_ = 0;
+    bool traceGpuQueryPending_ = false;
 
     // Activation glow, alive only for ~0.82 s after Activate() or a glow
     // config change; then released so nothing stays in VRAM while frozen.
