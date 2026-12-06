@@ -375,6 +375,18 @@ bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas
                      ToULL(canvas.GetPresentCount()));
     }
 
+    Section("FreezeCanvas hover wake-up present after idle stillness");
+    {
+        canvas.SetTool(wind::ToolType::Pen);
+        Sleep(180);
+        const uint64_t beforeWake = canvas.GetPresentCount();
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(180, 180));
+        CHECK(canvas.GetPresentCount() == beforeWake + 1);
+        // Immediate follow-up hover move must NOT trigger another wake present.
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(184, 182));
+        CHECK(canvas.GetPresentCount() == beforeWake + 1);
+    }
+
     Section("FreezeCanvas batched drawing + vector undo + clear");
     const uint64_t countBeforeDraw = canvas.GetPresentCount();
     canvas.SetTool(wind::ToolType::Pen);
