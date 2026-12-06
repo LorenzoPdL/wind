@@ -1,0 +1,2337 @@
+#include "StrokeEngine.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+#include <span>
+#include <utility>
+
+namespace wind {
+
+namespace {
+
+using PointSpan = std::span<const D2D1_POINT_2F>;
+using PressureSpan = std::span<const float>;
+
+// Windows Ink pen pressure response: maps normalized [0, 1] stylus pressure to
+// a multiplier on the tool's base width, smoothed with a light EMA to suppress
+// digitizer noise without feeling laggy.
+constexpr float kPressureMinScale = 0.22f;
+constexpr float kPressureMaxScale = 1.28f;
+constexpr float kPressureGamma = 0.85f;
+constexpr float kPressureEmaAlpha = 0.45f;
+
+// Freehand capture. Consecutive pointer samples closer than the active spacing
+// are dropped, so 1000-4000 Hz mice do not produce micro-kinks.
+//   Smoothing off: tight 1 px raw capture, drawn as a crisp polyline.
+//   Smoothing on:  spacing lerps 1.2 -> 4.5 DIP with strength, plus an EMA
+//                  stabilizer (alpha = 1 - 0.68 * strength) above 0.05.
+constexpr float kRawPointSpacing = 1.0f;
+constexpr float kSmoothSpacingMinDip = 1.2f;
+constexpr float kSmoothSpacingMaxDip = 4.5f;
+constexpr float kSmoothingOffStrength = 0.001f;
+constexpr float kEmaMinStrength = 0.05f;
+constexpr float kEmaStrengthWeight = 0.68f;
+// The exact release point is always recorded unless it duplicates the last one.
+constexpr float kFinalPointEpsilon = 0.5f;
+
+// Shape styles.
+constexpr float kMinCornerRadius = 0.5f;                  // below this a Rectangle stays sharp
+constexpr std::array<float, 2> kDashPattern{ 3.0f, 2.2f }; // dash / gap in stroke widths
+// Extra dirty-rect padding beyond half the stroke width (anti-aliased fringe).
+constexpr float kDirtyExtraPad = 6.0f;
+// Below this length a line/arrow degenerates into a round dot.
+constexpr float kDegenerateLength = 0.5f;
+// Shift-snapping increment for Line/Arrow (15 degrees; includes every 45).
+constexpr float kSnapStepRadians = std::numbers::pi_v<float> / 12.0f;
+
+// Arrowhead proportions.
+constexpr float kArrowHeadMinDips = 14.0f;
+constexpr float kArrowHeadWidthFactor = 3.8f;
+constexpr float kArrowHeadHalfWidthRatio = 0.55f; // half base width / head length
+constexpr float kArrowShaftInsetRatio = 0.6f;     // shaft stops this far (x head length) before the tip
+
+// Eraser cursor ring.
+constexpr float kRingHaloWidth = 3.5f;
+constexpr float kRingInnerWidth = 1.5f;
+constexpr float kRingMinRadius = 2.0f;
+constexpr float kRingPad = kRingHaloWidth + kDirtyExtraPad;
+
+constexpr D2D1_COLOR_F kTransparent{ 0.0f, 0.0f, 0.0f, 0.0f };
+constexpr D2D1_COLOR_F kRingHaloColor{ 0.0f, 0.0f, 0.0f, 0.55f };
+constexpr D2D1_COLOR_F kRingInnerColor{ 1.0f, 1.0f, 1.0f, 0.95f };
+constexpr D2D1_COLOR_F kWholeRingHaloColor{ 1.00f, 0.27f, 0.23f, 0.55f };
+constexpr D2D1_COLOR_F kWholeRingInnerColor{ 1.00f, 0.92f, 0.91f, 0.96f };
+constexpr float kWholeEraseMinRadiusDip = 6.0f;
+
+// Virtual (software) cursor shown during scaled-sensitivity drags. It mirrors
+// the system IDC_CROSS / eraser dot cursor the OS would otherwise show.
+constexpr float kCrossArmDip = 9.0f;     // arm length beyond the center gap
+constexpr float kCrossGapDip = 2.0f;     // empty pixels around the exact ink pixel
+constexpr float kCrossOutlinePx = 1.0f;  // black rim on each side of the white core
+constexpr float kEraserDotRadiusDip = 3.0f; // matches FreezeCanvas' eraser dot cursor
+constexpr float kEraserDotCoreRatio = 0.6f;
+constexpr float kVirtualCursorPad = 2.0f;
+constexpr D2D1_COLOR_F kCursorRimColor{ 0.0f, 0.0f, 0.0f, 0.9f };
+constexpr D2D1_COLOR_F kCursorCoreColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+// ----------------------------------------------------------------------------
+// Geometry math
+// ----------------------------------------------------------------------------
+
+bool IsFreehandTool(ToolType tool) noexcept
+{
+    return tool == ToolType::Pen || tool == ToolType::Highlighter || tool == ToolType::Eraser;
+}
+
+bool IsShapeTool(ToolType tool) noexcept
+{
+    return tool == ToolType::Line || tool == ToolType::Arrow || tool == ToolType::Rectangle ||
+           tool == ToolType::Ellipse;
+}
+
+bool IsBoxShapeTool(ToolType tool) noexcept
+{
+    return tool == ToolType::Rectangle || tool == ToolType::Ellipse;
+}
+
+bool IsSmoothingActive(const AppConfig& config) noexcept
+{
+    return config.smoothingEnabled && config.smoothingStrength > kSmoothingOffStrength;
+}
+
+constexpr D2D1_COLOR_F WithAlpha(D2D1_COLOR_F c, float a) noexcept
+{
+    c.a = a;
+    return c;
+}
+
+D2D1_POINT_2F Mid(D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
+{
+    return D2D1::Point2F((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+}
+
+float Distance(D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
+{
+    return std::hypot(b.x - a.x, b.y - a.y);
+}
+
+float SanitizeScale(float dpiScale) noexcept
+{
+    return (dpiScale > 0.25f) ? dpiScale : 1.0f;
+}
+
+float StrokePad(float width) noexcept
+{
+    return std::ceil(width * 0.5f) + kDirtyExtraPad;
+}
+
+float PressureWidth(float baseWidth, float pressure) noexcept
+{
+    const float p = std::clamp(pressure, 0.0f, 1.0f);
+    const float scale = kPressureMinScale + (kPressureMaxScale - kPressureMinScale) * std::pow(p, kPressureGamma);
+    return std::max(1.0f, baseWidth * scale);
+}
+
+float EffectiveMaxWidth(float baseWidth, bool hasPressure) noexcept
+{
+    return hasPressure ? (baseWidth * kPressureMaxScale) : baseWidth;
+}
+
+float ArrowHeadLength(float width, float dpiScale) noexcept
+{
+    return std::max(kArrowHeadMinDips * SanitizeScale(dpiScale), width * kArrowHeadWidthFactor);
+}
+
+bool IsRectEmpty(const D2D1_RECT_F& r) noexcept
+{
+    return !(r.right > r.left && r.bottom > r.top);
+}
+
+D2D1_RECT_F UnionRect(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept
+{
+    return D2D1::RectF(std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right),
+                       std::max(a.bottom, b.bottom));
+}
+
+bool RectEquals(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept
+{
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+bool RectsIntersect(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept
+{
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+bool IsFinitePoint(D2D1_POINT_2F pt) noexcept
+{
+    return std::isfinite(pt.x) && std::isfinite(pt.y);
+}
+
+// Padded bounding box of pts[lo..hi] (inclusive).
+D2D1_RECT_F PointsBounds(PointSpan pts, size_t lo, size_t hi, float pad) noexcept
+{
+    if (pts.empty()) {
+        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    hi = std::min(hi, pts.size() - 1);
+    lo = std::min(lo, hi);
+
+    D2D1_RECT_F r = D2D1::RectF(pts[lo].x, pts[lo].y, pts[lo].x, pts[lo].y);
+    for (size_t i = lo + 1; i <= hi; ++i) {
+        r.left = std::min(r.left, pts[i].x);
+        r.top = std::min(r.top, pts[i].y);
+        r.right = std::max(r.right, pts[i].x);
+        r.bottom = std::max(r.bottom, pts[i].y);
+    }
+    return D2D1::RectF(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad);
+}
+
+// Bounds of smoothed segments [first, end) plus optional tail. Each quadratic
+// segment k lies inside the convex hull of P[k-1], P[k], P[k+1].
+D2D1_RECT_F SegmentBounds(PointSpan pts, size_t first, size_t end, bool tail, float pad) noexcept
+{
+    const size_t n = pts.size() - 1;
+    const size_t lo = (first == 0) ? 0 : first - 1;
+    const size_t hi = tail ? n : std::min(end, n);
+    return PointsBounds(pts, lo, hi, pad);
+}
+
+D2D1_POINT_2F SnapAngle(D2D1_POINT_2F start, D2D1_POINT_2F end) noexcept
+{
+    const float dx = end.x - start.x;
+    const float dy = end.y - start.y;
+    const float len = std::hypot(dx, dy);
+    if (len < kDegenerateLength) {
+        return end;
+    }
+    const float snapped = std::round(std::atan2(dy, dx) / kSnapStepRadians) * kSnapStepRadians;
+    return D2D1::Point2F(start.x + len * std::cos(snapped), start.y + len * std::sin(snapped));
+}
+
+D2D1_POINT_2F ConstrainSquare(D2D1_POINT_2F start, D2D1_POINT_2F end) noexcept
+{
+    const float dx = end.x - start.x;
+    const float dy = end.y - start.y;
+    const float side = std::max(std::fabs(dx), std::fabs(dy));
+    return D2D1::Point2F(start.x + (dx < 0.0f ? -side : side), start.y + (dy < 0.0f ? -side : side));
+}
+
+D2D1_POINT_2F ResolveShapeEnd(ToolType tool, D2D1_POINT_2F start, D2D1_POINT_2F current, bool shiftHeld) noexcept
+{
+    if (!shiftHeld) {
+        return current;
+    }
+    switch (tool) {
+    case ToolType::Line:
+    case ToolType::Arrow:
+        return SnapAngle(start, current);
+    case ToolType::Rectangle:
+    case ToolType::Ellipse:
+        return ConstrainSquare(start, current); // square / perfect circle
+    case ToolType::Pen:
+    case ToolType::Highlighter:
+    case ToolType::Eraser:
+    default:
+        return current;
+    }
+}
+
+// Padded bounds of a full stroke as DrawStroke() renders it. Rectangles and
+// ellipses (filled or not) lie inside the box spanned by their two corners;
+// arrowheads are padded around BOTH endpoints, which also covers the tail
+// head of a double-headed arrow.
+D2D1_RECT_F StrokeBounds(ToolType tool, float width, float dpiScale, PointSpan pts) noexcept
+{
+    float pad = StrokePad(width);
+    if (tool == ToolType::Arrow) {
+        pad += ArrowHeadLength(width, dpiScale);
+    }
+    return PointsBounds(pts, 0, pts.empty() ? 0 : pts.size() - 1, pad);
+}
+
+D2D1_RECT_F ComputeStrokeBounds(const Stroke& s, float dpiScale) noexcept
+{
+    return StrokeBounds(s.tool, EffectiveMaxWidth(s.width, !s.pressures.empty()), dpiScale, s.points);
+}
+
+// The cached commit-time bounds, or a fresh computation for a stroke that
+// never went through EndStroke().
+D2D1_RECT_F CachedBounds(const Stroke& s, float dpiScale) noexcept
+{
+    return IsRectEmpty(s.bounds) ? ComputeStrokeBounds(s, dpiScale) : s.bounds;
+}
+
+// ----------------------------------------------------------------------------
+// Drawing primitives (shared by the ink layer and the live overlay)
+// ----------------------------------------------------------------------------
+
+struct DrawContext {
+    ID2D1Factory* factory = nullptr;
+    ID2D1RenderTarget* target = nullptr;
+    ID2D1SolidColorBrush* brush = nullptr;
+    ID2D1StrokeStyle* style = nullptr;       // solid, round caps / joins
+    ID2D1StrokeStyle* dashedStyle = nullptr; // custom dash, round caps / joins (may be null)
+    float dpiScale = 1.0f;
+
+    ID2D1StrokeStyle* LineStyle(bool dashed) const noexcept
+    {
+        return (dashed && dashedStyle != nullptr) ? dashedStyle : style;
+    }
+};
+
+ID2D1Factory* ResolveFactory(ID2D1Factory1* given, ID2D1RenderTarget* target, ComPtr<ID2D1Factory>& holder)
+{
+    if (given != nullptr) {
+        return given;
+    }
+    if (target != nullptr) {
+        target->GetFactory(&holder);
+    }
+    return holder.Get();
+}
+
+void DrawDot(const DrawContext& dc, D2D1_POINT_2F center, float width)
+{
+    const float r = width * 0.5f;
+    dc.target->FillEllipse(D2D1::Ellipse(center, r, r), dc.brush);
+}
+
+void DrawRoundLine(const DrawContext& dc, D2D1_POINT_2F a, D2D1_POINT_2F b, float width,
+                   ID2D1StrokeStyle* style)
+{
+    if (Distance(a, b) < kDegenerateLength) {
+        DrawDot(dc, b, width);
+        return;
+    }
+    dc.target->DrawLine(a, b, dc.brush, width, style);
+}
+
+// Builds the open figure for segments [first, end) of pts, plus the final
+// straight tail when `tail` is set. Both modes share one segment layout, so
+// incremental flushing, dirty bounds and replay work identically:
+//   segment 0:      P0 -> mid(P0,P1)
+//   segment i >= 1: smoothed: mid(P[i-1],P[i]) --ctrl P[i]--> mid(P[i],P[i+1])
+//                   raw:      mid(P[i-1],P[i]) -> P[i] -> mid(P[i],P[i+1])
+//   tail:           mid(P[n-1],P[n]) -> P[n]
+// The raw layout traces the exact recorded polyline (midpoints lie on it).
+HRESULT BuildSmoothedPath(ID2D1Factory* factory, bool smoothed, PointSpan pts, size_t first, size_t end, bool tail,
+                          ComPtr<ID2D1PathGeometry>& geometry)
+{
+    if (factory == nullptr || pts.size() < 2) {
+        return E_INVALIDARG;
+    }
+    const size_t n = pts.size() - 1;
+    end = std::min(end, n);
+    first = std::min(first, end);
+    if (first == end && !tail) {
+        return S_FALSE;
+    }
+
+    HRESULT hr = factory->CreatePathGeometry(&geometry);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = geometry->Open(&sink);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    const D2D1_POINT_2F startPt = (first == 0) ? pts[0] : Mid(pts[first - 1], pts[first]);
+    sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+    for (size_t k = first; k < end; ++k) {
+        if (k == 0) {
+            sink->AddLine(Mid(pts[0], pts[1]));
+        } else if (smoothed) {
+            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(pts[k], Mid(pts[k], pts[k + 1])));
+        } else {
+            sink->AddLine(pts[k]);
+            sink->AddLine(Mid(pts[k], pts[k + 1]));
+        }
+    }
+    if (tail) {
+        sink->AddLine(pts[n]);
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    return sink->Close();
+}
+
+// Draws segments [first, end) (+ tail) as one continuous geometry.
+void DrawSegments(const DrawContext& dc, float width, bool smoothed, PointSpan pts, size_t first, size_t end,
+                  bool tail)
+{
+    ComPtr<ID2D1PathGeometry> geometry;
+    const HRESULT hr = BuildSmoothedPath(dc.factory, smoothed, pts, first, end, tail, geometry);
+    if (hr == S_OK && geometry) {
+        dc.target->DrawGeometry(geometry.Get(), dc.brush, width, dc.style);
+    } else if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: BuildSmoothedPath", hr);
+    }
+}
+
+struct PressureSample {
+    D2D1_POINT_2F pt;
+    float r; // radius in physical pixels
+};
+
+// Samples segments [first, end) (+ optional tail) of a pressure stroke along
+// BuildSmoothedPath's exact segment layout, so incremental flushing, dirty
+// bounds and replay all agree. Consecutive samples are joined by tapered
+// pieces, so they only need to follow the curve, not overlap densely.
+void BuildPressureSamples(float baseWidth, bool smoothed, PointSpan pts, PressureSpan pressures, size_t first,
+                          size_t end, bool tail, std::vector<PressureSample>& samples)
+{
+    samples.clear();
+    if (pts.size() < 2 || pressures.size() != pts.size()) {
+        return;
+    }
+    const size_t n = pts.size() - 1;
+    end = std::min(end, n);
+    first = std::min(first, end);
+    if (first == end && !tail) {
+        return;
+    }
+    samples.reserve((end - first + 2) * 3);
+    using Sample = PressureSample;
+
+    const auto rad = [baseWidth](float p) noexcept { return PressureWidth(baseWidth, p) * 0.5f; };
+    const auto pushSample = [&samples](D2D1_POINT_2F pt, float r) {
+        if (!samples.empty() && Distance(samples.back().pt, pt) < 0.25f &&
+            std::fabs(samples.back().r - r) < 0.1f) {
+            return;
+        }
+        samples.push_back(Sample{ pt, r });
+    };
+
+    if (first == 0) {
+        pushSample(pts[0], rad(pressures[0]));
+    } else {
+        pushSample(Mid(pts[first - 1], pts[first]), rad(0.5f * (pressures[first - 1] + pressures[first])));
+    }
+
+    for (size_t k = first; k < end; ++k) {
+        if (k == 0) {
+            pushSample(Mid(pts[0], pts[1]), rad(0.5f * (pressures[0] + pressures[1])));
+        } else if (smoothed) {
+            const D2D1_POINT_2F p0 = Mid(pts[k - 1], pts[k]);
+            const D2D1_POINT_2F p1 = pts[k];
+            const D2D1_POINT_2F p2 = Mid(pts[k], pts[k + 1]);
+            const float pr0 = 0.5f * (pressures[k - 1] + pressures[k]);
+            const float pr1 = pressures[k];
+            const float pr2 = 0.5f * (pressures[k] + pressures[k + 1]);
+            // A piece is a straight tapered capsule with round ends, so a
+            // step of about one radius already reads as a smooth curve.
+            const float chord = Distance(p0, p1) + Distance(p1, p2);
+            const float maxR = std::max(rad(pr0), std::max(rad(pr1), rad(pr2)));
+            const int steps = std::clamp(static_cast<int>(std::ceil(chord / std::max(2.5f, maxR * 0.9f))), 2, 6);
+            for (int step = 1; step <= steps; ++step) {
+                const float t = static_cast<float>(step) / static_cast<float>(steps);
+                const float inv = 1.0f - t;
+                const D2D1_POINT_2F q = D2D1::Point2F(inv * inv * p0.x + 2.0f * inv * t * p1.x + t * t * p2.x,
+                                                      inv * inv * p0.y + 2.0f * inv * t * p1.y + t * t * p2.y);
+                const float pr = inv * inv * pr0 + 2.0f * inv * t * pr1 + t * t * pr2;
+                pushSample(q, rad(pr));
+            }
+        } else {
+            pushSample(pts[k], rad(pressures[k]));
+            pushSample(Mid(pts[k], pts[k + 1]), rad(0.5f * (pressures[k] + pressures[k + 1])));
+        }
+    }
+    if (tail) {
+        pushSample(pts[n], rad(pressures[n]));
+    }
+}
+
+// Variable-width (Windows Ink pressure) rendering as cheap analytic pieces: a
+// disc at every sample plus a flat-capped line of the mean width between
+// consecutive samples, i.e. a chain of tapered capsules.
+//
+// This replaced a single WINDING-union path of every disc and bridge: D2D had
+// to compute that union's self-intersections on the CPU, costing ~90 ms per
+// 250-point stroke (37 s to replay a dense drawing, which froze every erase /
+// undo). Pieces are O(samples) with no intersection work. Overlapping pieces
+// only double-blend anti-aliased edge pixels, which is invisible for opaque
+// ink and the eraser; translucent strokes go through an opacity layer
+// (DrawFreehand) so overlaps never darken.
+void DrawPressureSegments(const DrawContext& dc, float baseWidth, bool smoothed, PointSpan pts, PressureSpan pressures,
+                          size_t first, size_t end, bool tail)
+{
+    if (pressures.size() != pts.size() || pressures.empty()) {
+        DrawSegments(dc, baseWidth, smoothed, pts, first, end, tail);
+        return;
+    }
+    thread_local std::vector<PressureSample> samples; // reused: no per-frame allocation
+    BuildPressureSamples(baseWidth, smoothed, pts, pressures, first, end, tail, samples);
+    if (samples.empty()) {
+        return;
+    }
+    dc.target->FillEllipse(D2D1::Ellipse(samples[0].pt, samples[0].r, samples[0].r), dc.brush);
+    for (size_t i = 1; i < samples.size(); ++i) {
+        const PressureSample& a = samples[i - 1];
+        const PressureSample& b = samples[i];
+        if (Distance(a.pt, b.pt) > 0.05f) {
+            dc.target->DrawLine(a.pt, b.pt, dc.brush, a.r + b.r, nullptr); // null style = flat caps
+        }
+        dc.target->FillEllipse(D2D1::Ellipse(b.pt, b.r, b.r), dc.brush);
+    }
+}
+
+// Runs `draw` so that everything it paints composites as ONE surface at
+// `opacity` (the brush is opaque inside), giving self-overlapping translucent
+// strokes a uniform tint. Falls back to direct drawing without a layer.
+template <typename DrawFn>
+void WithOpacityLayer(const DrawContext& dc, float opacity, const D2D1_RECT_F& bounds, DrawFn&& draw)
+{
+    // Opaque ink needs no layer; nor does the eraser (alpha 0, COPY blend).
+    ComPtr<ID2D1DeviceContext> context;
+    if (opacity >= 0.999f || opacity <= 0.001f || FAILED(dc.target->QueryInterface(IID_PPV_ARGS(&context)))) {
+        draw();
+        return;
+    }
+    const D2D1_COLOR_F color = dc.brush->GetColor();
+    context->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                              D2D1::IdentityMatrix(), opacity, nullptr, D2D1_LAYER_OPTIONS1_NONE),
+                       nullptr);
+    dc.brush->SetColor(D2D1::ColorF(color.r, color.g, color.b, 1.0f));
+    draw();
+    dc.brush->SetColor(color);
+    context->PopLayer();
+}
+
+void DrawFreehand(const DrawContext& dc, float width, bool smoothed, PointSpan pts, PressureSpan pressures = {})
+{
+    if (pts.empty()) {
+        return;
+    }
+    const bool hasPressure = !pressures.empty() && pressures.size() == pts.size();
+    if (pts.size() == 1) {
+        DrawDot(dc, pts[0], hasPressure ? PressureWidth(width, pressures[0]) : width);
+        return;
+    }
+    if (hasPressure) {
+        const bool straight = pts.size() == 2;
+        const D2D1_RECT_F bounds = PointsBounds(pts, 0, pts.size() - 1, StrokePad(EffectiveMaxWidth(width, true)));
+        WithOpacityLayer(dc, dc.brush->GetColor().a, bounds, [&] {
+            DrawPressureSegments(dc, width, straight ? false : smoothed, pts, pressures, 0, pts.size() - 1, true);
+        });
+        return;
+    }
+    if (pts.size() == 2) {
+        DrawRoundLine(dc, pts[0], pts[1], width, dc.style);
+        return;
+    }
+    DrawSegments(dc, width, smoothed, pts, 0, pts.size() - 1, true);
+}
+
+// Solid filled arrowhead whose tip sits at `tip`, pointing along (ux, uy).
+void DrawArrowHead(const DrawContext& dc, float width, D2D1_POINT_2F tip, float ux, float uy, float headLen)
+{
+    if (dc.factory == nullptr) {
+        return;
+    }
+    const float halfBase = headLen * kArrowHeadHalfWidthRatio;
+    const D2D1_POINT_2F base = D2D1::Point2F(tip.x - ux * headLen, tip.y - uy * headLen);
+    const D2D1_POINT_2F left = D2D1::Point2F(base.x - uy * halfBase, base.y + ux * halfBase);
+    const D2D1_POINT_2F right = D2D1::Point2F(base.x + uy * halfBase, base.y - ux * halfBase);
+
+    ComPtr<ID2D1PathGeometry> head;
+    HRESULT hr = dc.factory->CreatePathGeometry(&head);
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(hr)) {
+        hr = head->Open(&sink);
+    }
+    if (SUCCEEDED(hr)) {
+        sink->BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(left);
+        sink->AddLine(right);
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        hr = sink->Close();
+    }
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: arrowhead geometry", hr);
+        return;
+    }
+    dc.target->FillGeometry(head.Get(), dc.brush);
+    // Thin round-joined outline (always solid): crisp but slightly softened corners.
+    dc.target->DrawGeometry(head.Get(), dc.brush, std::max(1.0f, width * 0.35f), dc.style);
+}
+
+void DrawArrow(const DrawContext& dc, float width, D2D1_POINT_2F start, D2D1_POINT_2F tip, bool doubleHeaded,
+               ID2D1StrokeStyle* shaftStyle)
+{
+    const float dx = tip.x - start.x;
+    const float dy = tip.y - start.y;
+    const float len = std::hypot(dx, dy);
+    if (len < kDegenerateLength) {
+        DrawDot(dc, tip, width);
+        return;
+    }
+    const float ux = dx / len;
+    const float uy = dy / len;
+    // Two heads share the length so they never overlap on a short arrow.
+    const float maxHead = doubleHeaded ? len * 0.5f : len;
+    const float headLen = std::min(ArrowHeadLength(width, dc.dpiScale), maxHead);
+
+    // The shaft stops well inside each head so its round caps never poke past
+    // either tip (the inset is >= 2.28 x width, the cap only 0.5 x width).
+    const float inset = headLen * kArrowShaftInsetRatio;
+    const float shaftFrom = doubleHeaded ? inset : 0.0f;
+    const float shaftTo = len - inset;
+    if (shaftTo - shaftFrom > kDegenerateLength) {
+        const D2D1_POINT_2F a = D2D1::Point2F(start.x + ux * shaftFrom, start.y + uy * shaftFrom);
+        const D2D1_POINT_2F b = D2D1::Point2F(start.x + ux * shaftTo, start.y + uy * shaftTo);
+        dc.target->DrawLine(a, b, dc.brush, width, shaftStyle);
+    }
+
+    DrawArrowHead(dc, width, tip, ux, uy, headLen);
+    if (doubleHeaded) {
+        DrawArrowHead(dc, width, start, -ux, -uy, headLen);
+    }
+}
+
+D2D1_RECT_F NormalizedRect(D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
+{
+    return D2D1::RectF(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y));
+}
+
+// Rectangle (sharp or rounded), optional translucent fill under the outline.
+void DrawRectangleShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b,
+                        ID2D1StrokeStyle* outlineStyle)
+{
+    const D2D1_RECT_F rect = NormalizedRect(a, b);
+    const bool rounded = s.cornerRadius > kMinCornerRadius;
+    const float radius =
+        rounded ? std::min(s.cornerRadius, std::min(rect.right - rect.left, rect.bottom - rect.top) * 0.5f) : 0.0f;
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
+
+    if (s.filled) {
+        dc.brush->SetColor(WithAlpha(s.color, s.fillAlpha));
+        if (rounded) {
+            dc.target->FillRoundedRectangle(rr, dc.brush);
+        } else {
+            dc.target->FillRectangle(rect, dc.brush);
+        }
+        dc.brush->SetColor(s.color);
+    }
+    if (rounded) {
+        // D2D strokes rounded rectangles differently when an axis-aligned clip
+        // is active (measured: edge pixels off by up to 177/255), which left
+        // notches after every region replay. The widened outline is a plain
+        // fill, and fills rasterize identically with or without a clip.
+        ComPtr<ID2D1RoundedRectangleGeometry> shape;
+        ComPtr<ID2D1PathGeometry> outline;
+        ComPtr<ID2D1GeometrySink> sink;
+        HRESULT hr = dc.factory ? dc.factory->CreateRoundedRectangleGeometry(rr, &shape) : E_POINTER;
+        if (SUCCEEDED(hr)) {
+            hr = dc.factory->CreatePathGeometry(&outline);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = outline->Open(&sink);
+        }
+        if (SUCCEEDED(hr)) {
+            sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+            hr = shape->Widen(s.width, outlineStyle, nullptr, D2D1_DEFAULT_FLATTENING_TOLERANCE, sink.Get());
+            const HRESULT closeHr = sink->Close();
+            hr = SUCCEEDED(hr) ? closeHr : hr;
+        }
+        if (SUCCEEDED(hr)) {
+            dc.target->FillGeometry(outline.Get(), dc.brush);
+        } else {
+            dc.target->DrawRoundedRectangle(rr, dc.brush, s.width, outlineStyle);
+        }
+    } else {
+        dc.target->DrawRectangle(rect, dc.brush, s.width, outlineStyle);
+    }
+}
+
+// Ellipse inscribed in the box spanned by a and b, optional translucent fill.
+void DrawEllipseShape(const DrawContext& dc, const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b,
+                      ID2D1StrokeStyle* outlineStyle)
+{
+    const D2D1_POINT_2F center = Mid(a, b);
+    const float rx = std::fabs(b.x - a.x) * 0.5f;
+    const float ry = std::fabs(b.y - a.y) * 0.5f;
+    if (rx < kDegenerateLength && ry < kDegenerateLength) {
+        DrawDot(dc, center, s.width);
+        return;
+    }
+    const D2D1_ELLIPSE ellipse = D2D1::Ellipse(center, rx, ry);
+    if (s.filled) {
+        dc.brush->SetColor(WithAlpha(s.color, s.fillAlpha));
+        dc.target->FillEllipse(ellipse, dc.brush);
+        dc.brush->SetColor(s.color);
+    }
+    dc.target->DrawEllipse(ellipse, dc.brush, s.width, outlineStyle);
+}
+
+// Renders one complete stroke (any tool) using ONLY the stroke's own stored
+// style, so replayed strokes never pick up later AppConfig changes. `pts`
+// overrides s.points (live previews pass the resolved two-point shape).
+void DrawStroke(const DrawContext& dc, const Stroke& s, PointSpan pts)
+{
+    if (pts.empty()) {
+        return;
+    }
+    dc.brush->SetColor(s.color);
+    ID2D1StrokeStyle* lineStyle = dc.LineStyle(s.dashed);
+
+    switch (s.tool) {
+    case ToolType::Pen:
+    case ToolType::Highlighter:
+    case ToolType::Eraser:
+        DrawFreehand(dc, s.width, s.smoothed, pts,
+                     (pts.data() == s.points.data() && pts.size() == s.points.size())
+                         ? PressureSpan(s.pressures)
+                         : PressureSpan{});
+        break;
+    case ToolType::Line:
+        DrawRoundLine(dc, pts.front(), pts.back(), s.width, lineStyle);
+        break;
+    case ToolType::Arrow:
+        DrawArrow(dc, s.width, pts.front(), pts.back(), s.doubleArrow, lineStyle);
+        break;
+    case ToolType::Rectangle:
+        DrawRectangleShape(dc, s, pts.front(), pts.back(), lineStyle);
+        break;
+    case ToolType::Ellipse:
+        DrawEllipseShape(dc, s, pts.front(), pts.back(), lineStyle);
+        break;
+    default:
+        break;
+    }
+}
+
+void DrawStroke(const DrawContext& dc, const Stroke& s)
+{
+    DrawStroke(dc, s, s.points);
+}
+
+// Pixel-snapped crosshair layout around the pixel nearest to `pos`. All edges
+// fall on whole pixels, so the aliased rectangles render razor sharp.
+struct CrosshairLayout {
+    std::array<D2D1_RECT_F, 4> arms{}; // white core: left, right, top, bottom
+    D2D1_RECT_F bounds{};              // everything drawn, including the rim
+};
+
+CrosshairLayout ComputeCrosshairLayout(D2D1_POINT_2F pos, float dpiScale) noexcept
+{
+    const float scale = SanitizeScale(dpiScale);
+    const float arm = std::max(4.0f, std::round(kCrossArmDip * scale));
+    const float gap = std::max(1.0f, std::round(kCrossGapDip * scale));
+    const float thickness = std::max(1.0f, std::floor(scale));
+    const float half = std::floor((thickness - 1.0f) * 0.5f);
+
+    // The core band covers the ink pixel: pixel N spans [N, N + 1).
+    const float bandLeft = std::round(pos.x) - half;
+    const float bandTop = std::round(pos.y) - half;
+    const float bandRight = bandLeft + thickness;
+    const float bandBottom = bandTop + thickness;
+
+    CrosshairLayout layout;
+    layout.arms[0] = D2D1::RectF(bandLeft - gap - arm, bandTop, bandLeft - gap, bandBottom);
+    layout.arms[1] = D2D1::RectF(bandRight + gap, bandTop, bandRight + gap + arm, bandBottom);
+    layout.arms[2] = D2D1::RectF(bandLeft, bandTop - gap - arm, bandRight, bandTop - gap);
+    layout.arms[3] = D2D1::RectF(bandLeft, bandBottom + gap, bandRight, bandBottom + gap + arm);
+
+    const float reach = gap + arm + kCrossOutlinePx + kVirtualCursorPad;
+    layout.bounds = D2D1::RectF(bandLeft - reach, bandTop - reach, bandRight + reach, bandBottom + reach);
+    return layout;
+}
+
+D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float d) noexcept
+{
+    return D2D1::RectF(r.left - d, r.top - d, r.right + d, r.bottom + d);
+}
+
+float EraserDotRadius(float dpiScale) noexcept
+{
+    return std::max(2.0f, kEraserDotRadiusDip * SanitizeScale(dpiScale));
+}
+
+bool AnyDashed(const std::vector<Stroke>& strokes) noexcept
+{
+    return std::any_of(strokes.begin(), strokes.end(), [](const Stroke& s) { return s.dashed; });
+}
+
+// ----------------------------------------------------------------------------
+// Whole-stroke eraser hit testing
+// ----------------------------------------------------------------------------
+
+float PointToSegmentDistSq(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) noexcept
+{
+    const float abx = b.x - a.x;
+    const float aby = b.y - a.y;
+    const float lenSq = abx * abx + aby * aby;
+    if (lenSq <= 1e-6f) {
+        const float dx = p.x - a.x;
+        const float dy = p.y - a.y;
+        return dx * dx + dy * dy;
+    }
+    const float t = std::clamp(((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq, 0.0f, 1.0f);
+    const float dx = p.x - (a.x + abx * t);
+    const float dy = p.y - (a.y + aby * t);
+    return dx * dx + dy * dy;
+}
+
+float Cross2D(D2D1_POINT_2F a, D2D1_POINT_2F b, D2D1_POINT_2F c) noexcept
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+bool SegmentsIntersect(D2D1_POINT_2F a0, D2D1_POINT_2F a1, D2D1_POINT_2F b0, D2D1_POINT_2F b1) noexcept
+{
+    const float d1 = Cross2D(b0, b1, a0);
+    const float d2 = Cross2D(b0, b1, a1);
+    const float d3 = Cross2D(a0, a1, b0);
+    const float d4 = Cross2D(a0, a1, b1);
+    if (((d1 > 0.0f && d2 < 0.0f) || (d1 < 0.0f && d2 > 0.0f)) &&
+        ((d3 > 0.0f && d4 < 0.0f) || (d3 < 0.0f && d4 > 0.0f))) {
+        return true;
+    }
+    return false;
+}
+
+float SegmentToSegmentDistSq(D2D1_POINT_2F a0, D2D1_POINT_2F a1, D2D1_POINT_2F b0, D2D1_POINT_2F b1) noexcept
+{
+    if (SegmentsIntersect(a0, a1, b0, b1)) {
+        return 0.0f;
+    }
+    const float d0 = PointToSegmentDistSq(a0, b0, b1);
+    const float d1 = PointToSegmentDistSq(a1, b0, b1);
+    const float d2 = PointToSegmentDistSq(b0, a0, a1);
+    const float d3 = PointToSegmentDistSq(b1, a0, a1);
+    return std::min(std::min(d0, d1), std::min(d2, d3));
+}
+
+bool PointInTriangle(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b, D2D1_POINT_2F c) noexcept
+{
+    const float c1 = Cross2D(a, b, p);
+    const float c2 = Cross2D(b, c, p);
+    const float c3 = Cross2D(c, a, p);
+    const bool hasNeg = (c1 < 0.0f) || (c2 < 0.0f) || (c3 < 0.0f);
+    const bool hasPos = (c1 > 0.0f) || (c2 > 0.0f) || (c3 > 0.0f);
+    return !(hasNeg && hasPos);
+}
+
+bool SegmentHitsTriangle(D2D1_POINT_2F p0, D2D1_POINT_2F p1, D2D1_POINT_2F a, D2D1_POINT_2F b, D2D1_POINT_2F c,
+                         float radiusSq) noexcept
+{
+    if (PointInTriangle(p0, a, b, c) || PointInTriangle(p1, a, b, c)) {
+        return true;
+    }
+    return SegmentToSegmentDistSq(p0, p1, a, b) <= radiusSq ||
+           SegmentToSegmentDistSq(p0, p1, b, c) <= radiusSq ||
+           SegmentToSegmentDistSq(p0, p1, c, a) <= radiusSq;
+}
+
+float SignedDistRoundedRect(D2D1_POINT_2F q, const D2D1_RECT_F& rect, float radius) noexcept
+{
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    const float hx = std::max(0.0f, (rect.right - rect.left) * 0.5f);
+    const float hy = std::max(0.0f, (rect.bottom - rect.top) * 0.5f);
+    const float r = std::clamp(radius, 0.0f, std::min(hx, hy));
+    const float qx = std::fabs(q.x - cx) - (hx - r);
+    const float qy = std::fabs(q.y - cy) - (hy - r);
+    const float outside = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f));
+    const float inside = std::min(std::max(qx, qy), 0.0f);
+    return outside + inside - r;
+}
+
+D2D1_POINT_2F EvalQuadratic(D2D1_POINT_2F p0, D2D1_POINT_2F ctrl, D2D1_POINT_2F p1, float t) noexcept
+{
+    const float inv = 1.0f - t;
+    return D2D1::Point2F(inv * inv * p0.x + 2.0f * inv * t * ctrl.x + t * t * p1.x,
+                         inv * inv * p0.y + 2.0f * inv * t * ctrl.y + t * t * p1.y);
+}
+
+bool HitTestStroke(const Stroke& s, D2D1_POINT_2F a, D2D1_POINT_2F b, float eraserRadius, float dpiScale) noexcept
+{
+    if (s.tool == ToolType::Eraser || s.points.empty()) {
+        return false;
+    }
+
+    const float effectiveWidth = EffectiveMaxWidth(s.width, !s.pressures.empty());
+    const float hitRadius = eraserRadius + effectiveWidth * 0.5f;
+    const float hitRadiusSq = hitRadius * hitRadius;
+
+    // Fast AABB rejection before detailed geometry checks.
+    const D2D1_RECT_F segBox = D2D1::RectF(std::min(a.x, b.x) - eraserRadius, std::min(a.y, b.y) - eraserRadius,
+                                           std::max(a.x, b.x) + eraserRadius, std::max(a.y, b.y) + eraserRadius);
+    const D2D1_RECT_F strokeBox = CachedBounds(s, dpiScale); // O(1): never rescans every point
+    if (segBox.right < strokeBox.left || segBox.left > strokeBox.right ||
+        segBox.bottom < strokeBox.top || segBox.top > strokeBox.bottom) {
+        return false;
+    }
+
+    const auto& pts = s.points;
+    if (pts.size() == 1) {
+        return PointToSegmentDistSq(pts[0], a, b) <= hitRadiusSq;
+    }
+
+    if (s.tool == ToolType::Line) {
+        return SegmentToSegmentDistSq(a, b, pts[0], pts[1]) <= hitRadiusSq;
+    }
+
+    if (s.tool == ToolType::Arrow) {
+        const D2D1_POINT_2F start = pts[0];
+        const D2D1_POINT_2F tip = pts[1];
+        if (SegmentToSegmentDistSq(a, b, start, tip) <= hitRadiusSq) {
+            return true;
+        }
+        const float dx = tip.x - start.x;
+        const float dy = tip.y - start.y;
+        const float len = std::hypot(dx, dy);
+        if (len >= kDegenerateLength) {
+            const float ux = dx / len;
+            const float uy = dy / len;
+            const float maxHead = s.doubleArrow ? len * 0.5f : len;
+            const float headLen = std::min(ArrowHeadLength(s.width, dpiScale), maxHead);
+            const float halfBase = headLen * kArrowHeadHalfWidthRatio;
+            const auto testHead = [&](D2D1_POINT_2F hTip, float hx, float hy) {
+                const D2D1_POINT_2F base = D2D1::Point2F(hTip.x - hx * headLen, hTip.y - hy * headLen);
+                const D2D1_POINT_2F left = D2D1::Point2F(base.x - hy * halfBase, base.y + hx * halfBase);
+                const D2D1_POINT_2F right = D2D1::Point2F(base.x + hy * halfBase, base.y - hx * halfBase);
+                return SegmentHitsTriangle(a, b, hTip, left, right, hitRadiusSq);
+            };
+            if (testHead(tip, ux, uy)) {
+                return true;
+            }
+            if (s.doubleArrow && testHead(start, -ux, -uy)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (s.tool == ToolType::Rectangle) {
+        const D2D1_RECT_F rect = NormalizedRect(pts[0], pts[1]);
+        const float radius = (s.cornerRadius >= kMinCornerRadius) ? s.cornerRadius : 0.0f;
+        const float segLen = Distance(a, b);
+        const float step = std::max(4.0f, hitRadius * 0.5f);
+        const int samples = std::max(1, static_cast<int>(std::ceil(segLen / step)));
+        for (int i = 0; i <= samples; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(samples);
+            const D2D1_POINT_2F q = D2D1::Point2F(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            const float sd = SignedDistRoundedRect(q, rect, radius);
+            if (s.filled ? (sd <= hitRadius) : (std::fabs(sd) <= hitRadius)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (s.tool == ToolType::Ellipse) {
+        const D2D1_RECT_F rect = NormalizedRect(pts[0], pts[1]);
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        const float rx = (rect.right - rect.left) * 0.5f;
+        const float ry = (rect.bottom - rect.top) * 0.5f;
+        if (rx < kDegenerateLength || ry < kDegenerateLength) {
+            return SegmentToSegmentDistSq(a, b, pts[0], pts[1]) <= hitRadiusSq;
+        }
+        const float segLen = Distance(a, b);
+        const float step = std::max(4.0f, hitRadius * 0.5f);
+        const int samples = std::max(1, static_cast<int>(std::ceil(segLen / step)));
+        for (int i = 0; i <= samples; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(samples);
+            const D2D1_POINT_2F q = D2D1::Point2F(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            const float nx = (q.x - cx) / rx;
+            const float ny = (q.y - cy) / ry;
+            const float u = std::hypot(nx, ny);
+            if (s.filled && u <= 1.0f) {
+                return true;
+            }
+            if (u < 1e-4f) {
+                if (std::min(rx, ry) <= hitRadius) {
+                    return true;
+                }
+                continue;
+            }
+            const float gx = nx / rx;
+            const float gy = ny / ry;
+            const float grad = std::hypot(gx, gy);
+            const float approxDist = (grad > 1e-6f) ? ((u - 1.0f) * u / grad) : ((u - 1.0f) * std::min(rx, ry));
+            if (s.filled ? (approxDist <= hitRadius) : (std::fabs(approxDist) <= hitRadius)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Freehand (Pen / Highlighter). A long stroke's box almost always overlaps
+    // the eraser, so each piece is box-rejected before the exact distance test
+    // (a quadratic piece lies inside the hull of its three control points).
+    const D2D1_RECT_F hitBox = D2D1::RectF(std::min(a.x, b.x) - hitRadius, std::min(a.y, b.y) - hitRadius,
+                                           std::max(a.x, b.x) + hitRadius, std::max(a.y, b.y) + hitRadius);
+    const auto missesHitBox = [&hitBox](D2D1_POINT_2F p, D2D1_POINT_2F q, D2D1_POINT_2F r) noexcept {
+        return std::max(p.x, std::max(q.x, r.x)) < hitBox.left || std::min(p.x, std::min(q.x, r.x)) > hitBox.right ||
+               std::max(p.y, std::max(q.y, r.y)) < hitBox.top || std::min(p.y, std::min(q.y, r.y)) > hitBox.bottom;
+    };
+    if (pts.size() == 2 || !s.smoothed) {
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            if (missesHitBox(pts[i], pts[i + 1], pts[i + 1])) {
+                continue;
+            }
+            if (SegmentToSegmentDistSq(a, b, pts[i], pts[i + 1]) <= hitRadiusSq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Smoothed freehand: matches BuildSmoothedPath (leading line, quadratic segments, tail).
+    const size_t n = pts.size() - 1;
+    if (SegmentToSegmentDistSq(a, b, pts[0], Mid(pts[0], pts[1])) <= hitRadiusSq) {
+        return true;
+    }
+    for (size_t k = 1; k < n; ++k) {
+        const D2D1_POINT_2F q0 = Mid(pts[k - 1], pts[k]);
+        const D2D1_POINT_2F q2 = Mid(pts[k], pts[k + 1]);
+        if (missesHitBox(q0, pts[k], q2)) {
+            continue;
+        }
+        D2D1_POINT_2F prev = q0;
+        constexpr int kSubdivs = 4;
+        for (int sIdx = 1; sIdx <= kSubdivs; ++sIdx) {
+            const D2D1_POINT_2F cur = EvalQuadratic(q0, pts[k], q2, static_cast<float>(sIdx) / kSubdivs);
+            if (SegmentToSegmentDistSq(a, b, prev, cur) <= hitRadiusSq) {
+                return true;
+            }
+            prev = cur;
+        }
+    }
+    return SegmentToSegmentDistSq(a, b, Mid(pts[n - 1], pts[n]), pts[n]) <= hitRadiusSq;
+}
+
+// Eraser strokes replace ink with transparent pixels: PRIMITIVE_BLEND_COPY with
+// per-primitive AA yields dst * (1 - coverage), i.e. DESTINATION_OUT with
+// smooth edges. Everything else uses normal SOURCE_OVER.
+template <typename DrawFn>
+void WithToolBlend(ToolType tool, ID2D1DeviceContext* inkCtx, DrawFn&& draw)
+{
+    if (tool != ToolType::Eraser) {
+        draw();
+        return;
+    }
+    if (inkCtx == nullptr) {
+        DebugLog(L"StrokeEngine: eraser skipped (ink target lacks ID2D1DeviceContext)");
+        return;
+    }
+    inkCtx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    draw();
+    inkCtx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+}
+
+// Runs `draw(inkCtx, brush)` inside BeginDraw/EndDraw on the ink layer with
+// identity transform and 1:1 physical-pixel units.
+template <typename DrawFn>
+bool RunInkSession(ID2D1BitmapRenderTarget* inkTarget, DrawFn&& draw)
+{
+    ComPtr<ID2D1DeviceContext> inkCtx;
+    if (FAILED(inkTarget->QueryInterface(IID_PPV_ARGS(&inkCtx)))) {
+        inkCtx.Reset();
+    }
+
+    inkTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    inkTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (inkCtx) {
+        inkCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        inkCtx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    }
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    HRESULT hr = inkTarget->CreateSolidColorBrush(kTransparent, &brush);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateSolidColorBrush (ink)", hr);
+        return false;
+    }
+
+    inkTarget->BeginDraw();
+    draw(inkCtx.Get(), brush.Get());
+    if (inkCtx) {
+        inkCtx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    }
+    hr = inkTarget->EndDraw();
+    if (FAILED(hr)) {
+        DebugLogHr(IsDeviceLostHr(hr) ? L"StrokeEngine: ink EndDraw (device lost)" : L"StrokeEngine: ink EndDraw",
+                   hr);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// Session / configuration
+// ============================================================================
+
+void StrokeEngine::ResetSession(UINT canvasWidth, UINT canvasHeight, float dpiScale)
+{
+    canvasWidth_ = canvasWidth;
+    canvasHeight_ = canvasHeight;
+    dpiScale_ = SanitizeScale(dpiScale);
+
+    drawing_ = false;
+    wholeStrokeErasing_ = false;
+    activeRemovedStrokes_.clear();
+    activeStroke_ = Stroke{};
+    startPoint_ = currentPoint_ = D2D1::Point2F(0.0f, 0.0f);
+    shiftHeld_ = false;
+    flushedSegments_ = 0;
+
+    completedStrokes_.clear();
+    undoStack_.clear();
+    redoStack_.clear();
+    pendingCommits_.clear();
+    needsReplay_ = false;
+    hasReplayRegion_ = false;
+
+    pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    hasPendingDirty_ = false;
+    pendingFullRedraw_ = false;
+    previewValid_ = false;
+
+    cursorVisible_ = false;
+    ringValid_ = false;
+
+    virtualCursorVisible_ = false;
+    virtualCursorValid_ = false;
+
+    SyncHistoryFlags();
+}
+
+void StrokeEngine::PauseSession()
+{
+    // Drop any unfinished drag (restoring uncommitted whole-stroke removals),
+    // clear transient bounds/cursor state, and keep completedStrokes_ +
+    // undoStack_ + redoStack_ intact in CPU RAM with zero GPU references.
+    DiscardActiveStroke();
+    canvasWidth_ = 0;
+    canvasHeight_ = 0;
+
+    pendingCommits_.clear();
+    needsReplay_ = !completedStrokes_.empty();
+    hasReplayRegion_ = false;
+
+    pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    hasPendingDirty_ = false;
+    pendingFullRedraw_ = false;
+    previewValid_ = false;
+
+    cursorVisible_ = false;
+    ringValid_ = false;
+
+    virtualCursorVisible_ = false;
+    virtualCursorValid_ = false;
+
+    SyncHistoryFlags();
+}
+
+void StrokeEngine::ResumeSession(UINT canvasWidth,
+                                 UINT canvasHeight,
+                                 float dpiScale,
+                                 ID2D1Factory1* factory,
+                                 ID2D1BitmapRenderTarget* inkTarget)
+{
+    canvasWidth_ = canvasWidth;
+    canvasHeight_ = canvasHeight;
+    dpiScale_ = SanitizeScale(dpiScale);
+
+    drawing_ = false;
+    wholeStrokeErasing_ = false;
+    activeRemovedStrokes_.clear();
+    activeStroke_ = Stroke{};
+    startPoint_ = currentPoint_ = D2D1::Point2F(0.0f, 0.0f);
+    shiftHeld_ = false;
+    flushedSegments_ = 0;
+
+    pendingCommits_.clear();
+    pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    hasPendingDirty_ = false;
+    pendingFullRedraw_ = false;
+    previewValid_ = false;
+
+    cursorVisible_ = false;
+    ringValid_ = false;
+
+    virtualCursorVisible_ = false;
+    virtualCursorValid_ = false;
+
+    SyncHistoryFlags();
+
+    // Arrowhead size depends on the DPI scale: re-derive every cached bound
+    // (including strokes parked in the undo / redo history) for this monitor.
+    const auto refresh = [this](Stroke& stroke) { stroke.bounds = ComputeStrokeBounds(stroke, dpiScale_); };
+    for (Stroke& stroke : completedStrokes_) {
+        refresh(stroke);
+    }
+    for (std::vector<HistoryAction>* stack : { &undoStack_, &redoStack_ }) {
+        for (HistoryAction& action : *stack) {
+            refresh(action.stroke);
+            for (RemovedStroke& removed : action.removed) {
+                refresh(removed.stroke);
+            }
+        }
+    }
+
+    hasReplayRegion_ = false;
+    needsReplay_ = !completedStrokes_.empty();
+    if (needsReplay_ && inkTarget != nullptr) {
+        // Populate inkTarget before FreezeCanvas::PresentFull() so frame 1
+        // already shows the remembered drawing with zero extra presents.
+        ReplayAll(factory, inkTarget);
+    }
+}
+
+void StrokeEngine::ClearDeviceResources()
+{
+    strokeStyle_.Reset();
+    styleFactory_.Reset();
+    dashedStrokeStyle_.Reset();
+    dashFactory_.Reset();
+    // A recreated ink target starts blank: rebuild it from the vector history.
+    if (!completedStrokes_.empty() || flushedSegments_ > 0) {
+        needsReplay_ = true;
+    }
+}
+
+const ToolState& StrokeEngine::GetState() const noexcept
+{
+    return state_;
+}
+
+void StrokeEngine::SetTool(ToolType tool)
+{
+    if (tool == state_.tool) {
+        return;
+    }
+    if (drawing_) {
+        EndStroke(currentPoint_, shiftHeld_); // keep the user's work
+    }
+    state_.tool = tool;
+    RefreshEraserRing();    // removes the ghost ring when leaving the eraser
+    RefreshVirtualCursor(); // crosshair <-> eraser dot have different bounds
+}
+
+void StrokeEngine::SetColorIndex(int colorIndex)
+{
+    state_.colorIndex = std::clamp(colorIndex, 0, static_cast<int>(kColorPaletteCount) - 1);
+}
+
+void StrokeEngine::SetBrushSize(BrushSize size)
+{
+    if (size == state_.size) {
+        return;
+    }
+    state_.size = size;
+    RefreshEraserRing(); // ring radius follows the eraser size
+}
+
+void StrokeEngine::SetConfig(const AppConfig& config)
+{
+    AppConfig next = config;
+    next.Sanitize();
+
+    const float oldEraserWidth = GetStrokeWidthPx(ToolType::Eraser, state_.size, dpiScale_, config_);
+    const bool oldWholeStroke = config_.eraserWholeStroke;
+    config_ = next;
+    const float newEraserWidth = GetStrokeWidthPx(ToolType::Eraser, state_.size, dpiScale_, config_);
+
+    // The active stroke keeps the style latched at BeginStroke(); only the
+    // eraser ring is live UI and must follow a resized or mode-switched eraser
+    // immediately (dirtying both old and new ring bounds so no ghost remains).
+    if (state_.tool == ToolType::Eraser) {
+        if (oldEraserWidth != newEraserWidth) {
+            RefreshEraserRing();
+        } else if (oldWholeStroke != config_.eraserWholeStroke && ringValid_) {
+            AddDirty(ringBounds_);
+        }
+    }
+}
+
+const AppConfig& StrokeEngine::GetConfig() const noexcept
+{
+    return config_;
+}
+
+// ============================================================================
+// Pointer ingestion (records only; never renders)
+// ============================================================================
+
+void StrokeEngine::BeginStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+{
+    if (!IsFinitePoint(pt)) {
+        return; // a NaN / inf sample would poison bounds, dirty rects and hit tests
+    }
+    if (drawing_) {
+        EndStroke(currentPoint_, shiftHeld_, activeHasPressure_ ? lastPressure_ : -1.0f); // missed button-up: commit
+    }
+    TrackCursorDuringStroke(pt);
+
+    const ToolType tool = state_.tool;
+    if (tool == ToolType::Eraser && config_.eraserWholeStroke) {
+        // Full-trace eraser: swipe across any visible ink stroke to remove the
+        // whole trace cleanly (undoable / redoable as one history entry).
+        activeStroke_ = Stroke{};
+        activeRemovedStrokes_.clear();
+        activeHasPressure_ = false;
+        startPoint_ = pt;
+        currentPoint_ = pt;
+        shiftHeld_ = false;
+        flushedSegments_ = 0;
+        drawing_ = true;
+        wholeStrokeErasing_ = true;
+        previewValid_ = false;
+        EraseTouchedStrokes(pt, pt);
+        return;
+    }
+
+    const bool smoothing = IsSmoothingActive(config_);
+    const bool usePressure = IsFreehandTool(tool) && config_.penPressureEnabled && pressure >= 0.0f;
+
+    // Latch the full style onto the stroke: undo / replay never consult config_.
+    activeStroke_ = Stroke{};
+    activeStroke_.tool = tool;
+    activeStroke_.color = GetColorForTool(tool, state_.colorIndex, config_);
+    activeStroke_.width = GetStrokeWidthPx(tool, state_.size, dpiScale_, config_);
+    activeStroke_.smoothed = smoothing;
+    if (tool == ToolType::Rectangle) {
+        activeStroke_.cornerRadius = config_.rectCornerRadiusDip * dpiScale_;
+    }
+    if (IsBoxShapeTool(tool)) {
+        activeStroke_.filled = config_.shapeFilled;
+        activeStroke_.fillAlpha = config_.shapeFillAlpha;
+    }
+    if (IsShapeTool(tool)) {
+        activeStroke_.dashed = config_.shapeDashed;
+    }
+    if (tool == ToolType::Arrow) {
+        activeStroke_.doubleArrow = config_.arrowDoubleHeaded;
+    }
+    if (IsFreehandTool(tool)) {
+        activeStroke_.points.reserve(512);
+        if (usePressure) {
+            activeStroke_.pressures.reserve(512);
+        }
+    }
+    activeStroke_.points.push_back(pt); // the start point is always exact
+    activeHasPressure_ = usePressure;
+    if (usePressure) {
+        lastPressure_ = std::clamp(pressure, 0.0f, 1.0f);
+        activeStroke_.pressures.push_back(lastPressure_);
+    }
+
+    // Freehand capture filter for this stroke. The eraser never lags: it must
+    // stay exactly under its cursor ring, so it gets no EMA stabilizer.
+    if (smoothing) {
+        const float t = config_.smoothingStrength;
+        minPointSpacing_ = (kSmoothSpacingMinDip + (kSmoothSpacingMaxDip - kSmoothSpacingMinDip) * t) * dpiScale_;
+        emaAlpha_ = (t > kEmaMinStrength && tool != ToolType::Eraser) ? 1.0f - kEmaStrengthWeight * t : 1.0f;
+    } else {
+        minPointSpacing_ = kRawPointSpacing;
+        emaAlpha_ = 1.0f;
+    }
+
+    startPoint_ = pt;
+    currentPoint_ = pt;
+    shiftHeld_ = shiftHeld;
+    flushedSegments_ = 0;
+    drawing_ = true;
+
+    previewValid_ = false;
+    RefreshPreview(false);
+}
+
+void StrokeEngine::AddStrokePoint(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+{
+    if (!drawing_ || !IsFinitePoint(pt)) {
+        return;
+    }
+    TrackCursorDuringStroke(pt);
+
+    if (wholeStrokeErasing_) {
+        const D2D1_POINT_2F prev = currentPoint_;
+        currentPoint_ = pt;
+        EraseTouchedStrokes(prev, pt);
+        return;
+    }
+
+    const bool modeChanged = ApplyShiftState(shiftHeld);
+    const bool moved = pt.x != currentPoint_.x || pt.y != currentPoint_.y;
+    currentPoint_ = pt;
+
+    const ToolType tool = activeStroke_.tool;
+    const bool appended = IsFreehandTool(tool) && AppendFilteredPoint(pt, pressure);
+
+    if (modeChanged) {
+        RefreshPreview(false);
+    } else if (IsStraightLineMode() || IsShapeTool(tool)) {
+        if (moved) {
+            RefreshPreview(false);
+        }
+    } else if (appended) {
+        // Highlighter: only the last few points changed. Pen: tail moved.
+        RefreshPreview(tool == ToolType::Highlighter);
+    }
+}
+
+void StrokeEngine::EndStroke(D2D1_POINT_2F pt, bool shiftHeld, float pressure)
+{
+    if (!drawing_) {
+        return;
+    }
+    if (!IsFinitePoint(pt)) {
+        pt = currentPoint_; // still commit the stroke, ending at the last good sample
+    }
+    TrackCursorDuringStroke(pt);
+
+    if (wholeStrokeErasing_) {
+        const D2D1_POINT_2F prev = currentPoint_;
+        currentPoint_ = pt;
+        EraseTouchedStrokes(prev, pt);
+        drawing_ = false;
+        wholeStrokeErasing_ = false;
+        if (!activeRemovedStrokes_.empty()) {
+            HistoryAction action;
+            action.kind = HistoryAction::Kind::EraseStrokes;
+            action.removed = std::move(activeRemovedStrokes_);
+            undoStack_.push_back(std::move(action));
+            redoStack_.clear();
+            SyncHistoryFlags();
+        }
+        activeRemovedStrokes_.clear();
+        return;
+    }
+
+    ApplyShiftState(shiftHeld);
+    currentPoint_ = pt;
+
+    const ToolType tool = activeStroke_.tool;
+    if (IsFreehandTool(tool)) {
+        // Bypass the stabilizer: the stroke ends exactly at the release point.
+        AppendFinalPoint(pt, pressure);
+    }
+
+    std::vector<D2D1_POINT_2F> points;
+    std::vector<float> pressures;
+    size_t drawnSegments = 0;
+
+    if (IsStraightLineMode()) {
+        points = { startPoint_, currentPoint_ };
+    } else if (IsShapeTool(tool)) {
+        points = { startPoint_, ResolveShapeEnd(tool, startPoint_, currentPoint_, shiftHeld_) };
+    } else {
+        if (IsIncrementalInkStroke()) {
+            drawnSegments = flushedSegments_;
+        }
+        points = std::move(activeStroke_.points);
+        points.shrink_to_fit();
+        if (activeHasPressure_ && activeStroke_.pressures.size() == points.size()) {
+            pressures = std::move(activeStroke_.pressures);
+            pressures.shrink_to_fit();
+        }
+    }
+
+    // Inherit every latched style field (color, width, smoothed, fill, dash,
+    // corner radius, double arrow) from the active stroke.
+    Stroke committed = std::move(activeStroke_);
+    committed.points = std::move(points);
+    committed.pressures = std::move(pressures);
+    committed.bounds = ComputeStrokeBounds(committed, dpiScale_);
+
+    // The live preview disappears this frame; the commit's own bounds are
+    // added when FlushToInkTarget() actually draws it.
+    if (previewValid_) {
+        AddDirty(previewBounds_);
+    }
+    previewValid_ = false;
+
+    drawing_ = false;
+    activeHasPressure_ = false;
+    activeStroke_ = Stroke{};
+    shiftHeld_ = false;
+    flushedSegments_ = 0;
+
+    completedStrokes_.push_back(std::move(committed));
+    HistoryAction action;
+    action.kind = HistoryAction::Kind::AddStroke;
+    undoStack_.push_back(std::move(action));
+    redoStack_.clear(); // new stroke starts a fresh branch of history
+    pendingCommits_.push_back(PendingCommit{ completedStrokes_.size() - 1, drawnSegments });
+    SyncHistoryFlags();
+}
+
+void StrokeEngine::CancelActiveStroke()
+{
+    DiscardActiveStroke();
+}
+
+void StrokeEngine::UpdateCursor(D2D1_POINT_2F pt, bool insideCanvas)
+{
+    if (!IsFinitePoint(pt)) {
+        return;
+    }
+    cursorPos_ = pt;
+    cursorVisible_ = insideCanvas;
+    RefreshEraserRing();
+}
+
+void StrokeEngine::SetHardwareEraserRing(bool enabled)
+{
+    if (hardwareEraserRing_ == enabled) {
+        return;
+    }
+    hardwareEraserRing_ = enabled;
+    RefreshEraserRing();
+}
+
+void StrokeEngine::SetVirtualCursor(D2D1_POINT_2F pt, bool visible)
+{
+    if (!IsFinitePoint(pt)) {
+        pt = virtualCursorPos_;
+    }
+    virtualCursorPos_ = pt;
+    virtualCursorVisible_ = visible;
+    RefreshVirtualCursor();
+}
+
+// ============================================================================
+// Vector undo / clear
+// ============================================================================
+
+bool StrokeEngine::Undo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (drawing_) {
+        // Undo mid-drag drops only the stroke in progress.
+        DiscardActiveStroke();
+        if (inkTarget != nullptr) {
+            if (needsReplay_) {
+                ReplayAll(factory, inkTarget);
+            } else if (hasReplayRegion_) {
+                ReplayRegion(factory, inkTarget);
+            }
+        }
+        return true;
+    }
+    if (undoStack_.empty()) {
+        return false;
+    }
+
+    HistoryAction action = std::move(undoStack_.back());
+    undoStack_.pop_back();
+    if (action.kind == HistoryAction::Kind::AddStroke) {
+        if (!completedStrokes_.empty()) {
+            action.stroke = std::move(completedStrokes_.back());
+            completedStrokes_.pop_back();
+            RequestRegionReplay(CachedBounds(action.stroke, dpiScale_));
+        }
+    } else {
+        // Re-insert erased strokes in reverse order to restore exact Z-order.
+        for (auto it = action.removed.rbegin(); it != action.removed.rend(); ++it) {
+            const size_t pos = std::min(it->index, completedStrokes_.size());
+            completedStrokes_.insert(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(pos), it->stroke);
+            RequestRegionReplay(CachedBounds(it->stroke, dpiScale_));
+        }
+    }
+    redoStack_.push_back(std::move(action));
+    SyncHistoryFlags();
+
+    if (inkTarget != nullptr) {
+        // On failure the replay flags stay set and the next flush retries.
+        if (needsReplay_) {
+            ReplayAll(factory, inkTarget);
+        } else if (hasReplayRegion_) {
+            ReplayRegion(factory, inkTarget);
+        }
+    }
+    return true;
+}
+
+bool StrokeEngine::Redo(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (redoStack_.empty()) {
+        return false;
+    }
+    if (drawing_) {
+        DiscardActiveStroke();
+    }
+
+    HistoryAction action = std::move(redoStack_.back());
+    redoStack_.pop_back();
+    if (action.kind == HistoryAction::Kind::AddStroke) {
+        // Region replay (not a plain draw on top) keeps exact layering, e.g.
+        // a redone eraser stroke over translucent highlighter.
+        RequestRegionReplay(CachedBounds(action.stroke, dpiScale_));
+        completedStrokes_.push_back(std::move(action.stroke));
+        action.stroke = Stroke{};
+    } else {
+        // Re-apply removals in forward order (exact inverse of Undo's reverse insert).
+        for (const RemovedStroke& item : action.removed) {
+            if (item.index < completedStrokes_.size()) {
+                RequestRegionReplay(CachedBounds(completedStrokes_[item.index], dpiScale_));
+                completedStrokes_.erase(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(item.index));
+            }
+        }
+    }
+    undoStack_.push_back(std::move(action));
+    SyncHistoryFlags();
+
+    if (inkTarget != nullptr) {
+        if (needsReplay_) {
+            ReplayAll(factory, inkTarget);
+        } else if (hasReplayRegion_) {
+            ReplayRegion(factory, inkTarget);
+        }
+    }
+    return true;
+}
+
+bool StrokeEngine::ClearAll(ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (!drawing_ && completedStrokes_.empty()) {
+        return false;
+    }
+
+    DiscardActiveStroke();
+    completedStrokes_.clear();
+    undoStack_.clear();
+    redoStack_.clear();
+    pendingCommits_.clear();
+    SyncHistoryFlags();
+
+    needsReplay_ = true; // replaying an empty history == clearing
+    hasReplayRegion_ = false;
+    pendingFullRedraw_ = true;
+    if (inkTarget != nullptr &&
+        RunInkSession(inkTarget, [inkTarget](ID2D1DeviceContext*, ID2D1SolidColorBrush*) {
+            inkTarget->Clear(kTransparent);
+        })) {
+        needsReplay_ = false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Per-frame flush
+// ============================================================================
+
+DirtyUpdate StrokeEngine::FlushToInkTarget(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (inkTarget != nullptr) {
+        if (needsReplay_) {
+            ReplayAll(factory, inkTarget);
+        } else {
+            if (hasReplayRegion_) {
+                ReplayRegion(factory, inkTarget); // on failure escalates to a full replay next frame
+            }
+            if (!needsReplay_ && (!pendingCommits_.empty() || HasUnflushedSegments())) {
+                DrawPendingInk(factory, inkTarget);
+            }
+        }
+    }
+
+    DirtyUpdate update;
+    if (pendingFullRedraw_) {
+        update.needsRender = true;
+        update.fullRedraw = true;
+    } else if (hasPendingDirty_) {
+        const float w = static_cast<float>(canvasWidth_);
+        const float h = static_cast<float>(canvasHeight_);
+        const float left = std::clamp(std::floor(pendingDirtyRect_.left), 0.0f, w);
+        const float top = std::clamp(std::floor(pendingDirtyRect_.top), 0.0f, h);
+        const float right = std::clamp(std::ceil(pendingDirtyRect_.right), 0.0f, w);
+        const float bottom = std::clamp(std::ceil(pendingDirtyRect_.bottom), 0.0f, h);
+        if (right > left && bottom > top) {
+            update.needsRender = true;
+            update.dirtyRect.left = static_cast<LONG>(left);
+            update.dirtyRect.top = static_cast<LONG>(top);
+            update.dirtyRect.right = static_cast<LONG>(right);
+            update.dirtyRect.bottom = static_cast<LONG>(bottom);
+        }
+    }
+
+    pendingFullRedraw_ = false;
+    hasPendingDirty_ = false;
+    pendingDirtyRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    return update;
+}
+
+void StrokeEngine::RenderLiveOverlay(ID2D1Factory1* factory, ID2D1DeviceContext* canvasContext) const
+{
+    if (canvasContext == nullptr) {
+        return;
+    }
+    const bool showRing = state_.tool == ToolType::Eraser && cursorVisible_ && !hardwareEraserRing_;
+    if (!drawing_ && !showRing && !virtualCursorVisible_) {
+        return;
+    }
+
+    ID2D1RenderTarget* target = canvasContext;
+    ComPtr<ID2D1Factory> factoryHolder;
+    ID2D1Factory* baseFactory = ResolveFactory(factory, target, factoryHolder);
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    const HRESULT hr = target->CreateSolidColorBrush(kTransparent, &brush);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateSolidColorBrush (overlay)", hr);
+        return;
+    }
+
+    DrawContext dc;
+    dc.factory = baseFactory;
+    dc.target = target;
+    dc.brush = brush.Get();
+    dc.style = EnsureStrokeStyle(baseFactory);
+    dc.dashedStyle = (drawing_ && activeStroke_.dashed) ? EnsureDashedStrokeStyle(baseFactory) : nullptr;
+    dc.dpiScale = dpiScale_;
+
+    if (drawing_) {
+        const Stroke& s = activeStroke_;
+        if (IsStraightLineMode()) {
+            const std::array<D2D1_POINT_2F, 2> line{ startPoint_, currentPoint_ };
+            DrawStroke(dc, s, line);
+        } else if (IsShapeTool(s.tool)) {
+            const std::array<D2D1_POINT_2F, 2> shape{ startPoint_,
+                                                      ResolveShapeEnd(s.tool, startPoint_, currentPoint_, shiftHeld_) };
+            DrawStroke(dc, s, shape);
+        } else if (s.tool == ToolType::Highlighter) {
+            // One unified geometry => uniform translucency, no blotchy joins.
+            DrawStroke(dc, s);
+        } else if (s.tool == ToolType::Pen && !s.points.empty()) {
+            // Live tail (or initial dot) not yet baked into the ink layer.
+            brush->SetColor(s.color);
+            const size_t n = s.points.size() - 1;
+            const bool hasP = !s.pressures.empty() && s.pressures.size() == s.points.size();
+            if (n == 0) {
+                DrawDot(dc, s.points[0], hasP ? PressureWidth(s.width, s.pressures[0]) : s.width);
+            } else if (hasP) {
+                DrawPressureSegments(dc, s.width, s.smoothed, s.points, s.pressures, n, n, true);
+            } else {
+                DrawRoundLine(dc, Mid(s.points[n - 1], s.points[n]), s.points[n], s.width, dc.style);
+            }
+        }
+    }
+
+    if (showRing) {
+        const float r = EraserRingRadius();
+        const D2D1_ELLIPSE ring = D2D1::Ellipse(cursorPos_, r, r);
+        if (config_.eraserWholeStroke) {
+            ID2D1StrokeStyle* dashed = EnsureDashedStrokeStyle(baseFactory);
+            brush->SetColor(kWholeRingHaloColor);
+            target->DrawEllipse(ring, brush.Get(), kRingHaloWidth, dashed);
+            brush->SetColor(kWholeRingInnerColor);
+            target->DrawEllipse(ring, brush.Get(), kRingInnerWidth, dashed);
+        } else {
+            brush->SetColor(kRingHaloColor);
+            target->DrawEllipse(ring, brush.Get(), kRingHaloWidth);
+            brush->SetColor(kRingInnerColor);
+            target->DrawEllipse(ring, brush.Get(), kRingInnerWidth);
+        }
+    }
+
+    // Topmost: the software cursor sits above ink, previews and the ring.
+    if (virtualCursorVisible_) {
+        DrawVirtualCursor(canvasContext, brush.Get());
+    }
+}
+
+void StrokeEngine::DrawVirtualCursor(ID2D1DeviceContext* context, ID2D1SolidColorBrush* brush) const
+{
+    if (state_.tool == ToolType::Eraser) {
+        // Same white-core / black-rim dot as the system eraser cursor,
+        // concentric with the ring (both use the exact sub-pixel position).
+        const float outer = EraserDotRadius(dpiScale_);
+        brush->SetColor(kCursorRimColor);
+        context->FillEllipse(D2D1::Ellipse(virtualCursorPos_, outer, outer), brush);
+        const float inner = outer * kEraserDotCoreRatio;
+        brush->SetColor(kCursorCoreColor);
+        context->FillEllipse(D2D1::Ellipse(virtualCursorPos_, inner, inner), brush);
+        return;
+    }
+
+    // Precision crosshair: black rim first, then the 1 px (DPI-scaled) white
+    // core, all on whole-pixel edges with antialiasing off for crisp lines.
+    const CrosshairLayout layout = ComputeCrosshairLayout(virtualCursorPos_, dpiScale_);
+    const D2D1_ANTIALIAS_MODE previousMode = context->GetAntialiasMode();
+    context->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    brush->SetColor(kCursorRimColor);
+    for (const D2D1_RECT_F& arm : layout.arms) {
+        context->FillRectangle(Inflate(arm, kCrossOutlinePx), brush);
+    }
+    brush->SetColor(kCursorCoreColor);
+    for (const D2D1_RECT_F& arm : layout.arms) {
+        context->FillRectangle(arm, brush);
+    }
+    context->SetAntialiasMode(previousMode);
+}
+
+bool StrokeEngine::HasPendingUpdate() const noexcept
+{
+    return hasPendingDirty_ || pendingFullRedraw_ || needsReplay_ || hasReplayRegion_ || !pendingCommits_.empty() ||
+           HasUnflushedSegments();
+}
+
+bool StrokeEngine::IsDrawing() const noexcept
+{
+    return drawing_;
+}
+
+size_t StrokeEngine::GetStrokeCount() const noexcept
+{
+    return completedStrokes_.size();
+}
+
+// ============================================================================
+// Private helpers
+// ============================================================================
+
+bool StrokeEngine::IsStraightLineMode() const noexcept
+{
+    return drawing_ && shiftHeld_ &&
+           (activeStroke_.tool == ToolType::Pen || activeStroke_.tool == ToolType::Highlighter);
+}
+
+bool StrokeEngine::IsIncrementalInkStroke() const noexcept
+{
+    return drawing_ && !wholeStrokeErasing_ &&
+           (activeStroke_.tool == ToolType::Eraser || (activeStroke_.tool == ToolType::Pen && !shiftHeld_));
+}
+
+bool StrokeEngine::HasUnflushedSegments() const noexcept
+{
+    const size_t count = activeStroke_.points.size();
+    return IsIncrementalInkStroke() && count >= 2 && flushedSegments_ < count - 1;
+}
+
+bool StrokeEngine::EraseTouchedStrokes(D2D1_POINT_2F a, D2D1_POINT_2F b)
+{
+    if (completedStrokes_.empty()) {
+        return false;
+    }
+    const float eraserRadius = std::max(EraserRingRadius(), kWholeEraseMinRadiusDip * dpiScale_);
+    bool erasedAny = false;
+    for (size_t i = completedStrokes_.size(); i > 0; --i) {
+        const size_t idx = i - 1;
+        if (HitTestStroke(completedStrokes_[idx], a, b, eraserRadius, dpiScale_)) {
+            // Only the erased trace's own area is rebuilt and presented; the
+            // rest of the ink layer (and the screen) is untouched.
+            RequestRegionReplay(CachedBounds(completedStrokes_[idx], dpiScale_));
+            RemovedStroke item;
+            item.index = idx;
+            item.stroke = std::move(completedStrokes_[idx]);
+            completedStrokes_.erase(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(idx));
+            activeRemovedStrokes_.push_back(std::move(item));
+            erasedAny = true;
+        }
+    }
+    if (erasedAny) {
+        SyncHistoryFlags();
+    }
+    return erasedAny;
+}
+
+// Records one freehand sample through the per-stroke capture filter.
+//
+// The EMA stabilizer state is the last RECORDED point: each new point moves
+// emaAlpha_ of the way from it toward the cursor, and is kept only once that
+// step reaches minPointSpacing_. Being distance-based rather than per-sample,
+// the smoothing feels identical on 125 Hz and 8000 Hz mice, and the lag is
+// bounded by minPointSpacing_ / emaAlpha_ (EndStroke closes it exactly).
+bool StrokeEngine::AppendFilteredPoint(D2D1_POINT_2F pt, float pressure)
+{
+    auto& pts = activeStroke_.points;
+    if (pts.empty()) {
+        pts.push_back(pt);
+        if (activeHasPressure_) {
+            lastPressure_ = (pressure >= 0.0f) ? std::clamp(pressure, 0.0f, 1.0f) : lastPressure_;
+            activeStroke_.pressures.push_back(lastPressure_);
+        }
+        return true;
+    }
+    const D2D1_POINT_2F last = pts.back();
+    D2D1_POINT_2F next = pt;
+    if (emaAlpha_ < 1.0f) {
+        next = D2D1::Point2F(last.x + emaAlpha_ * (pt.x - last.x), last.y + emaAlpha_ * (pt.y - last.y));
+    }
+    if (activeHasPressure_ && pressure >= 0.0f) {
+        const float clampedP = std::clamp(pressure, 0.0f, 1.0f);
+        lastPressure_ = lastPressure_ + kPressureEmaAlpha * (clampedP - lastPressure_);
+    }
+    if (Distance(last, next) < minPointSpacing_) {
+        return false; // too close: duplicate from a high-polling-rate mouse or jitter
+    }
+    pts.push_back(next);
+    if (activeHasPressure_) {
+        activeStroke_.pressures.push_back(lastPressure_);
+    }
+    return true;
+}
+
+// Records the exact release point (no stabilizer, no spacing filter), so a
+// smoothed stroke always converges onto the cursor and never ends short.
+bool StrokeEngine::AppendFinalPoint(D2D1_POINT_2F pt, float pressure)
+{
+    auto& pts = activeStroke_.points;
+    if (!pts.empty() && Distance(pts.back(), pt) < kFinalPointEpsilon) {
+        return false;
+    }
+    pts.push_back(pt);
+    if (activeHasPressure_) {
+        if (pressure >= 0.0f) {
+            const float clampedP = std::clamp(pressure, 0.0f, 1.0f);
+            lastPressure_ = lastPressure_ + kPressureEmaAlpha * (clampedP - lastPressure_);
+        }
+        activeStroke_.pressures.push_back(lastPressure_);
+    }
+    return true;
+}
+
+// Returns true when the active stroke's rendering mode changed.
+bool StrokeEngine::ApplyShiftState(bool shiftHeld) noexcept
+{
+    if (shiftHeld == shiftHeld_) {
+        return false;
+    }
+    const ToolType tool = activeStroke_.tool;
+    if (tool == ToolType::Eraser) {
+        shiftHeld_ = shiftHeld; // the eraser ignores Shift
+        return false;
+    }
+    if (tool == ToolType::Pen && shiftHeld && flushedSegments_ > 0) {
+        // Freehand ink is already baked: rebuild its area without it.
+        // Points are kept, so releasing Shift redraws the freehand path.
+        RequestRegionReplay(ComputeStrokeBounds(activeStroke_, dpiScale_));
+        flushedSegments_ = 0;
+    }
+    shiftHeld_ = shiftHeld;
+    return true;
+}
+
+void StrokeEngine::TrackCursorDuringStroke(D2D1_POINT_2F pt)
+{
+    cursorPos_ = pt;
+    cursorVisible_ = pt.x >= 0.0f && pt.y >= 0.0f && pt.x <= static_cast<float>(canvasWidth_) &&
+                     pt.y <= static_cast<float>(canvasHeight_);
+    RefreshEraserRing();
+}
+
+void StrokeEngine::DiscardActiveStroke()
+{
+    if (!drawing_) {
+        return;
+    }
+    if (wholeStrokeErasing_) {
+        if (!activeRemovedStrokes_.empty()) {
+            for (auto it = activeRemovedStrokes_.rbegin(); it != activeRemovedStrokes_.rend(); ++it) {
+                const size_t pos = std::min(it->index, completedStrokes_.size());
+                RequestRegionReplay(CachedBounds(it->stroke, dpiScale_));
+                completedStrokes_.insert(completedStrokes_.begin() + static_cast<std::ptrdiff_t>(pos),
+                                         std::move(it->stroke));
+            }
+            activeRemovedStrokes_.clear();
+        }
+        drawing_ = false;
+        wholeStrokeErasing_ = false;
+        SyncHistoryFlags();
+        return;
+    }
+    if (IsIncrementalInkStroke() && flushedSegments_ > 0) {
+        // Remove baked pen ink / restore erased pixels under the stroke only.
+        RequestRegionReplay(ComputeStrokeBounds(activeStroke_, dpiScale_));
+    }
+    if (previewValid_) {
+        AddDirty(previewBounds_);
+    }
+    previewValid_ = false;
+    drawing_ = false;
+    activeStroke_ = Stroke{};
+    shiftHeld_ = false;
+    flushedSegments_ = 0;
+}
+
+void StrokeEngine::SyncHistoryFlags() noexcept
+{
+    state_.canUndo = !undoStack_.empty();
+    state_.canRedo = !redoStack_.empty();
+    state_.canClear = !completedStrokes_.empty();
+}
+
+// Full bounds of what RenderLiveOverlay() draws for the active stroke.
+bool StrokeEngine::ComputePreviewBounds(D2D1_RECT_F& bounds) const
+{
+    if (!drawing_) {
+        return false;
+    }
+    const Stroke& s = activeStroke_;
+    if (IsStraightLineMode()) {
+        const std::array<D2D1_POINT_2F, 2> line{ startPoint_, currentPoint_ };
+        bounds = StrokeBounds(s.tool, s.width, dpiScale_, line);
+        return true;
+    }
+    if (IsShapeTool(s.tool)) {
+        const std::array<D2D1_POINT_2F, 2> shape{ startPoint_,
+                                                  ResolveShapeEnd(s.tool, startPoint_, currentPoint_, shiftHeld_) };
+        bounds = StrokeBounds(s.tool, s.width, dpiScale_, shape);
+        return true;
+    }
+    if (s.points.empty()) {
+        return false;
+    }
+    if (s.tool == ToolType::Highlighter) {
+        bounds = StrokeBounds(s.tool, EffectiveMaxWidth(s.width, !s.pressures.empty()), dpiScale_, s.points);
+        return true;
+    }
+    if (s.tool == ToolType::Pen) {
+        const size_t n = s.points.size() - 1;
+        bounds = PointsBounds(s.points, (n == 0) ? 0 : n - 1, n,
+                              StrokePad(EffectiveMaxWidth(s.width, !s.pressures.empty())));
+        return true;
+    }
+    return false; // Eraser: drawn straight into the ink layer
+}
+
+void StrokeEngine::RefreshPreview(bool incrementalHighlighter)
+{
+    const auto& pts = activeStroke_.points;
+    if (incrementalHighlighter && previewValid_ && pts.size() >= 2) {
+        // Appending P[n] changes the old tail and adds a segment + new tail,
+        // all inside the hull of P[n-2..n].
+        const size_t n = pts.size() - 1;
+        const D2D1_RECT_F local = PointsBounds(pts, (n >= 2) ? n - 2 : 0, n,
+                                               StrokePad(EffectiveMaxWidth(activeStroke_.width, activeHasPressure_)));
+        AddDirty(local);
+        previewBounds_ = UnionRect(previewBounds_, local);
+        return;
+    }
+
+    D2D1_RECT_F next{};
+    const bool hasNext = ComputePreviewBounds(next);
+    if (previewValid_) {
+        AddDirty(previewBounds_);
+    }
+    if (hasNext) {
+        AddDirty(next);
+    }
+    previewBounds_ = next;
+    previewValid_ = hasNext;
+}
+
+void StrokeEngine::RefreshEraserRing()
+{
+    const bool show = state_.tool == ToolType::Eraser && cursorVisible_ && !hardwareEraserRing_;
+    D2D1_RECT_F next{};
+    if (show) {
+        const float r = EraserRingRadius() + kRingPad;
+        next =D2D1::RectF(cursorPos_.x - r, cursorPos_.y - r, cursorPos_.x + r, cursorPos_.y + r);
+        if (ringValid_ && RectEquals(next, ringBounds_)) {
+            return;
+        }
+    }
+    if (ringValid_) {
+        AddDirty(ringBounds_); // erase the previous ring (no ghosts)
+    }
+    if (show) {
+        AddDirty(next);
+    }
+    ringBounds_ = next;
+    ringValid_ = show;
+}
+
+float StrokeEngine::EraserRingRadius() const noexcept
+{
+    return std::max(GetStrokeWidthPx(ToolType::Eraser, state_.size, dpiScale_, config_) * 0.5f, kRingMinRadius);
+}
+
+D2D1_RECT_F StrokeEngine::VirtualCursorBounds() const noexcept
+{
+    if (state_.tool == ToolType::Eraser) {
+        const float r = EraserDotRadius(dpiScale_) + kVirtualCursorPad;
+        return D2D1::RectF(std::floor(virtualCursorPos_.x - r), std::floor(virtualCursorPos_.y - r),
+                           std::ceil(virtualCursorPos_.x + r), std::ceil(virtualCursorPos_.y + r));
+    }
+    return ComputeCrosshairLayout(virtualCursorPos_, dpiScale_).bounds;
+}
+
+// Same pattern as the eraser ring: dirty the old bounds and the new ones, so
+// the software cursor glides with the ink and never leaves a ghost.
+void StrokeEngine::RefreshVirtualCursor()
+{
+    const bool show = virtualCursorVisible_;
+    D2D1_RECT_F next{};
+    if (show) {
+        next = VirtualCursorBounds();
+        if (virtualCursorValid_ && RectEquals(next, virtualCursorBounds_)) {
+            return;
+        }
+    }
+    if (virtualCursorValid_) {
+        AddDirty(virtualCursorBounds_);
+    }
+    if (show) {
+        AddDirty(next);
+    }
+    virtualCursorBounds_ = next;
+    virtualCursorValid_ = show;
+}
+
+void StrokeEngine::AddDirty(const D2D1_RECT_F& rect) noexcept
+{
+    if (IsRectEmpty(rect)) {
+        return;
+    }
+    pendingDirtyRect_ = hasPendingDirty_ ? UnionRect(pendingDirtyRect_, rect) : rect;
+    hasPendingDirty_ = true;
+}
+
+// Schedules a rebuild of `region` on the next flush (or the synchronous replay
+// in Undo / Redo). Regions accumulate until consumed.
+void StrokeEngine::RequestRegionReplay(const D2D1_RECT_F& region)
+{
+    if (IsRectEmpty(region)) {
+        return;
+    }
+    if (!pendingCommits_.empty()) {
+        // Undrawn commits are tracked by index, which an erase / undo may shift:
+        // rebuild everything instead (rare: same-frame commit + erase / undo).
+        needsReplay_ = true;
+        pendingFullRedraw_ = true;
+    }
+    if (needsReplay_) {
+        return; // a full replay already covers every region
+    }
+    pendingReplayRegion_ = hasReplayRegion_ ? UnionRect(pendingReplayRegion_, region) : region;
+    hasReplayRegion_ = true;
+}
+
+// Clears the ink layer to transparent and replays the whole vector history
+// (plus any baked part of the active Pen/Eraser stroke) in a single pass.
+bool StrokeEngine::ReplayAll(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    const bool ok = ReplayStrokes(factory, inkTarget, nullptr);
+    pendingFullRedraw_ = true;
+    if (!ok) {
+        needsReplay_ = true;
+        return false;
+    }
+    needsReplay_ = false;
+    hasReplayRegion_ = false;
+    pendingCommits_.clear();
+    return true;
+}
+
+bool StrokeEngine::ReplayRegion(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    if (!hasReplayRegion_) {
+        return true;
+    }
+    hasReplayRegion_ = false;
+
+    // Whole pixels only, so the clear and the redraw cover the same pixel set
+    // under the aliased clip (no half-cleared anti-aliased seams at the edge).
+    const float w = static_cast<float>(canvasWidth_);
+    const float h = static_cast<float>(canvasHeight_);
+    const D2D1_RECT_F region = D2D1::RectF(std::clamp(std::floor(pendingReplayRegion_.left), 0.0f, w),
+                                           std::clamp(std::floor(pendingReplayRegion_.top), 0.0f, h),
+                                           std::clamp(std::ceil(pendingReplayRegion_.right), 0.0f, w),
+                                           std::clamp(std::ceil(pendingReplayRegion_.bottom), 0.0f, h));
+    if (IsRectEmpty(region)) {
+        return true; // entirely off-canvas: nothing visible changed
+    }
+
+    if (!ReplayStrokes(factory, inkTarget, &region)) {
+        needsReplay_ = true; // ink layer state unknown: rebuild it all next frame
+        pendingFullRedraw_ = true;
+        return false;
+    }
+    AddDirty(region);
+    return true;
+}
+
+// Shared replay pass. With a region, only that area is cleared (the clip also
+// bounds Clear) and only strokes whose cached bounds reach it are redrawn.
+bool StrokeEngine::ReplayStrokes(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget,
+                                 const D2D1_RECT_F* region)
+{
+    ComPtr<ID2D1Factory> factoryHolder;
+    ID2D1Factory* baseFactory = ResolveFactory(factory, inkTarget, factoryHolder);
+    ID2D1StrokeStyle* style = EnsureStrokeStyle(baseFactory);
+    ID2D1StrokeStyle* dashedStyle = AnyDashed(completedStrokes_) ? EnsureDashedStrokeStyle(baseFactory) : nullptr;
+
+    const bool fullReplay = region == nullptr;
+    size_t replayedSegments = flushedSegments_;
+    const bool ok = RunInkSession(inkTarget, [&](ID2D1DeviceContext* inkCtx, ID2D1SolidColorBrush* brush) {
+        if (!fullReplay) {
+            inkTarget->PushAxisAlignedClip(*region, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        inkTarget->Clear(kTransparent);
+
+        DrawContext dc;
+        dc.factory = baseFactory;
+        dc.target = inkTarget;
+        dc.brush = brush;
+        dc.style = style;
+        dc.dashedStyle = dashedStyle;
+        dc.dpiScale = dpiScale_;
+
+        // Each stroke replays with its own stored style, never the current config.
+        for (const Stroke& s : completedStrokes_) {
+            if (!fullReplay && !RectsIntersect(CachedBounds(s, dpiScale_), *region)) {
+                continue;
+            }
+            WithToolBlend(s.tool, inkCtx, [&] { DrawStroke(dc, s); });
+        }
+
+        // The active Pen / pixel-Eraser stroke. A full replay bakes every
+        // recorded segment; a region replay restores only what was already
+        // baked, because segments drawn inside the clip alone would be
+        // skipped outside it by the next incremental flush.
+        if (IsIncrementalInkStroke() && activeStroke_.points.size() >= 2) {
+            const Stroke& a = activeStroke_;
+            const size_t n = a.points.size() - 1;
+            const size_t upTo = fullReplay ? n : std::min(flushedSegments_, n);
+            if (upTo > 0) {
+                brush->SetColor(a.color);
+                WithToolBlend(a.tool, inkCtx, [&] {
+                    DrawPressureSegments(dc, a.width, a.smoothed, a.points, a.pressures, 0, upTo, false);
+                });
+            }
+            replayedSegments = upTo;
+        } else if (fullReplay) {
+            replayedSegments = 0;
+        }
+
+        if (!fullReplay) {
+            inkTarget->PopAxisAlignedClip();
+        }
+    });
+
+    if (ok) {
+        flushedSegments_ = replayedSegments;
+    }
+    return ok;
+}
+
+// Draws just-completed strokes and newly completed active segments onto the
+// ink layer, accumulating only their padded bounds as dirty.
+bool StrokeEngine::DrawPendingInk(ID2D1Factory1* factory, ID2D1BitmapRenderTarget* inkTarget)
+{
+    ComPtr<ID2D1Factory> factoryHolder;
+    ID2D1Factory* baseFactory = ResolveFactory(factory, inkTarget, factoryHolder);
+    ID2D1StrokeStyle* style = EnsureStrokeStyle(baseFactory);
+    const bool needsDash = std::any_of(pendingCommits_.begin(), pendingCommits_.end(), [this](const PendingCommit& pc) {
+        return pc.strokeIndex < completedStrokes_.size() && completedStrokes_[pc.strokeIndex].dashed;
+    });
+    ID2D1StrokeStyle* dashedStyle = needsDash ? EnsureDashedStrokeStyle(baseFactory) : nullptr;
+
+    const bool ok = RunInkSession(inkTarget, [&](ID2D1DeviceContext* inkCtx, ID2D1SolidColorBrush* brush) {
+        DrawContext dc;
+        dc.factory = baseFactory;
+        dc.target = inkTarget;
+        dc.brush = brush;
+        dc.style = style;
+        dc.dashedStyle = dashedStyle;
+        dc.dpiScale = dpiScale_;
+
+        // Completed strokes first: they are older than the active stroke.
+        for (const PendingCommit& pc : pendingCommits_) {
+            if (pc.strokeIndex >= completedStrokes_.size()) {
+                continue;
+            }
+            const Stroke& s = completedStrokes_[pc.strokeIndex];
+            const float maxW = EffectiveMaxWidth(s.width, !s.pressures.empty());
+            if (pc.drawnSegments > 0 && s.points.size() >= 2) {
+                // Incremental Pen/Eraser: only the remaining segments + tail.
+                const size_t n = s.points.size() - 1;
+                brush->SetColor(s.color);
+                WithToolBlend(s.tool, inkCtx, [&] {
+                    DrawPressureSegments(dc, s.width, s.smoothed, s.points, s.pressures, pc.drawnSegments, n, true);
+                });
+                AddDirty(SegmentBounds(s.points, pc.drawnSegments, n, true, StrokePad(maxW)));
+            } else {
+                WithToolBlend(s.tool, inkCtx, [&] { DrawStroke(dc, s); });
+                AddDirty(StrokeBounds(s.tool, maxW, dpiScale_, s.points));
+            }
+        }
+
+        if (HasUnflushedSegments()) {
+            const Stroke& a = activeStroke_;
+            const size_t n = a.points.size() - 1;
+            const float maxW = EffectiveMaxWidth(a.width, !a.pressures.empty());
+            brush->SetColor(a.color);
+            WithToolBlend(a.tool, inkCtx, [&] {
+                DrawPressureSegments(dc, a.width, a.smoothed, a.points, a.pressures, flushedSegments_, n, false);
+            });
+            AddDirty(SegmentBounds(a.points, flushedSegments_, n, false, StrokePad(maxW)));
+            flushedSegments_ = n;
+        }
+    });
+
+    pendingCommits_.clear();
+    if (!ok) {
+        // Ink layer state is unknown: rebuild it from the vectors next frame.
+        needsReplay_ = true;
+        pendingFullRedraw_ = true;
+    }
+    return ok;
+}
+
+ID2D1StrokeStyle* StrokeEngine::EnsureStrokeStyle(ID2D1Factory* factory) const
+{
+    if (factory == nullptr) {
+        return nullptr;
+    }
+    if (strokeStyle_ && styleFactory_.Get() == factory) {
+        return strokeStyle_.Get();
+    }
+
+    strokeStyle_.Reset();
+    styleFactory_.Reset();
+
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
+        D2D1_DASH_STYLE_SOLID, 0.0f);
+    const HRESULT hr = factory->CreateStrokeStyle(props, nullptr, 0, &strokeStyle_);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateStrokeStyle", hr);
+        strokeStyle_.Reset();
+        return nullptr;
+    }
+    styleFactory_ = factory;
+    return strokeStyle_.Get();
+}
+
+// Lazily created dashed style for Line / Arrow shaft / Rectangle / Ellipse
+// outlines. Dash lengths are in stroke widths, so dashes scale with the brush.
+// Rebuilt whenever the factory changes; released in ClearDeviceResources().
+ID2D1StrokeStyle* StrokeEngine::EnsureDashedStrokeStyle(ID2D1Factory* factory) const
+{
+    if (factory == nullptr) {
+        return nullptr;
+    }
+    if (dashedStrokeStyle_ && dashFactory_.Get() == factory) {
+        return dashedStrokeStyle_.Get();
+    }
+
+    dashedStrokeStyle_.Reset();
+    dashFactory_.Reset();
+
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
+        D2D1_DASH_STYLE_CUSTOM, 0.0f);
+    const HRESULT hr = factory->CreateStrokeStyle(props, kDashPattern.data(),
+                                                  static_cast<UINT32>(kDashPattern.size()), &dashedStrokeStyle_);
+    if (FAILED(hr)) {
+        DebugLogHr(L"StrokeEngine: CreateStrokeStyle (dashed)", hr);
+        dashedStrokeStyle_.Reset();
+        return nullptr; // DrawContext::LineStyle() falls back to the solid style
+    }
+    dashFactory_ = factory;
+    return dashedStrokeStyle_.Get();
+}
+
+} // namespace wind

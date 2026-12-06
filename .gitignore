@@ -1,0 +1,73 @@
+# ==============================================================================
+# Zero-Leak .gitignore
+# ==============================================================================
+
+# --- Secrets & Credentials ---
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.kdbx
+*secret*
+*credential*
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
+service-account*.json
+firebase*.json
+kubeconfig
+
+# --- Personal & Local Data ---
+*.local
+*.local.*
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql
+*.bak
+*.csv
+!/fixtures/*.csv
+!/fixtures/**/*.csv
+*.log
+logs/
+tmp/
+temp/
+notes/
+scratch/
+
+# --- IDE & Editor State ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.iml
+.cursor/
+.claude/settings.local.json
+*.swp
+*.swo
+*~
+
+# --- OS & Machine Artifacts ---
+.DS_Store
+Thumbs.db
+desktop.ini
+._*
+.Spotlight-V100
+.Trashes
+
+# --- Build, Cache & Dependencies ---
+node_modules/
+.venv/
+venv/
+__pycache__/
+dist/
+build/
+.cache/
+coverage/

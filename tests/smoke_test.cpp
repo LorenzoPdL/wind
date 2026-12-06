@@ -1,0 +1,1000 @@
+// Fast end-to-end smoke test for wind_core: DPI awareness, monitor lookup,
+// graphics device lifecycle, on-demand capture and the FreezeCanvas
+// activate/present/deactivate lifecycle (including OBS-visibility guardrails).
+//
+// Exit code 0 on success; non-zero with diagnostics on stderr on failure.
+
+#include <windows.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/AppConfig.h"
+#include "core/MonitorUtil.h"
+#include "core/MouseSpeedHook.h"
+#include "drawing/DrawingTypes.h"
+#include "drawing/StrokeEngine.h"
+#include "graphics/FreezeCanvas.h"
+#include "graphics/GraphicsDevice.h"
+#include "graphics/ScreenCapture.h"
+#include "ui/ConfigPanel.h"
+#include "ui/CursorManager.h"
+#include "ui/FloatingToolbox.h"
+#include "ui/RadialMenu.h"
+
+namespace {
+
+int g_failures = 0;
+int g_dismissCount = 0; // outlives the canvas callback
+
+bool Check(bool condition, const char* expression, int line)
+{
+    if (!condition) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expression);
+        std::fflush(stderr);
+    }
+    return condition;
+}
+
+// Records a failure but lets the test continue.
+#define CHECK(cond) Check((cond), #cond, __LINE__)
+
+// Records a failure and aborts the test (later steps depend on this one).
+#define REQUIRE(cond)                    \
+    do {                                 \
+        if (!CHECK(cond)) {              \
+            return false;                \
+        }                                \
+    } while (false)
+
+void Section(const char* name)
+{
+    std::printf("[ RUN  ] %s\n", name);
+    std::fflush(stdout);
+}
+
+std::string ToUtf8(const std::wstring& text)
+{
+    if (text.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), result.data(), size,
+                        nullptr, nullptr);
+    return result;
+}
+
+const char* CaptureMethodName(wind::CaptureMethod method)
+{
+    switch (method) {
+    case wind::CaptureMethod::DxgiDesktopDuplication:
+        return "DxgiDesktopDuplication";
+    case wind::CaptureMethod::GdiBitBltFallback:
+        return "GdiBitBltFallback";
+    case wind::CaptureMethod::None:
+        return "None";
+    }
+    return "Unknown";
+}
+
+unsigned long long ToULL(uint64_t value)
+{
+    return static_cast<unsigned long long>(value);
+}
+
+void PrintRect(const char* label, const RECT& rect)
+{
+    std::fprintf(stderr, "  %s = {%ld, %ld, %ld, %ld}\n", label, rect.left, rect.top, rect.right,
+                 rect.bottom);
+}
+
+bool RectsEqual(const RECT& a, const RECT& b)
+{
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+// Pumps pending Win32 messages without blocking, for roughly `totalMs`.
+void PumpMessagesFor(DWORD totalMs)
+{
+    constexpr DWORD kSliceMs = 10;
+    const ULONGLONG deadline = GetTickCount64() + totalMs;
+    while (GetTickCount64() < deadline) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(kSliceMs);
+    }
+}
+
+bool CheckAllGetters(const wind::GraphicsDevice& graphics)
+{
+    bool ok = true;
+    ok &= CHECK(graphics.IsInitialized());
+    ok &= CHECK(graphics.GetD3DDevice() != nullptr);
+    ok &= CHECK(graphics.GetD3DContext() != nullptr);
+    ok &= CHECK(graphics.GetDXGIDevice() != nullptr);
+    ok &= CHECK(graphics.GetDXGIFactory() != nullptr);
+    ok &= CHECK(graphics.GetD2DFactory() != nullptr);
+    ok &= CHECK(graphics.GetD2DDevice() != nullptr);
+    ok &= CHECK(graphics.GetD2DContext() != nullptr);
+    ok &= CHECK(graphics.GetDCompDevice() != nullptr);
+    return ok;
+}
+
+bool IsDesktopInputAccessible()
+{
+    POINT pt{};
+    if (GetCursorPos(&pt) != FALSE) {
+        return true;
+    }
+    return GetLastError() != ERROR_ACCESS_DENIED;
+}
+
+wind::CapturedFrame CreateSyntheticFrame(wind::GraphicsDevice& graphics,
+                                         const wind::MonitorInfo& monitor)
+{
+    wind::CapturedFrame frame;
+    const UINT width = static_cast<UINT>(monitor.Width());
+    const UINT height = static_cast<UINT>(monitor.Height());
+
+    std::vector<uint32_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height),
+                                 0xFF1E293Bu);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc = { 1, 0 };
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    const D3D11_SUBRESOURCE_DATA initData{ pixels.data(), width * 4u, 0 };
+    wind::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(graphics.GetD3DDevice()->CreateTexture2D(&desc, &initData, &texture))) {
+        return frame;
+    }
+    wind::ComPtr<IDXGISurface> surface;
+    if (FAILED(texture.As(&surface))) {
+        return frame;
+    }
+    const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    wind::ComPtr<ID2D1Bitmap1> bitmap;
+    if (FAILED(graphics.GetD2DContext()->CreateBitmapFromDxgiSurface(surface.Get(), &props,
+                                                                     &bitmap))) {
+        return frame;
+    }
+
+    frame.texture = std::move(texture);
+    frame.bitmap = std::move(bitmap);
+    frame.width = width;
+    frame.height = height;
+    frame.dpiX = monitor.dpiX;
+    frame.dpiY = monitor.dpiY;
+    frame.method = wind::CaptureMethod::GdiBitBltFallback;
+    return frame;
+}
+
+bool CaptureAndValidate(wind::GraphicsDevice& graphics, const wind::MonitorInfo& monitor,
+                        wind::CapturedFrame& outFrame)
+{
+    outFrame = wind::ScreenCapture::CaptureMonitor(graphics, monitor);
+    if (!outFrame.IsValid() && !IsDesktopInputAccessible()) {
+        std::printf("         [SKIP] live desktop capture unavailable (workstation locked / "
+                    "non-interactive desktop); using synthetic GPU frame for canvas tests\n");
+        outFrame = CreateSyntheticFrame(graphics, monitor);
+        REQUIRE(outFrame.IsValid());
+        return true;
+    }
+    REQUIRE(outFrame.IsValid());
+    if (!CHECK(outFrame.width == static_cast<UINT>(monitor.Width())) ||
+        !CHECK(outFrame.height == static_cast<UINT>(monitor.Height()))) {
+        std::fprintf(stderr, "  frame = %ux%u, monitor = %dx%d\n", outFrame.width, outFrame.height,
+                     monitor.Width(), monitor.Height());
+        return false;
+    }
+    CHECK(outFrame.method == wind::CaptureMethod::DxgiDesktopDuplication ||
+          outFrame.method == wind::CaptureMethod::GdiBitBltFallback);
+    std::printf("         captured %ux%u via %s\n", outFrame.width, outFrame.height,
+                CaptureMethodName(outFrame.method));
+    return true;
+}
+
+// Validates everything that must hold while the canvas is active.
+bool CheckActiveState(const wind::FreezeCanvas& canvas, HWND hwnd, const wind::MonitorInfo& monitor)
+{
+    bool ok = true;
+    ok &= CHECK(canvas.IsActive());
+    ok &= CHECK(canvas.GetInkTarget() != nullptr);
+    ok &= CHECK(canvas.GetFrameLatencyWaitableObject() != nullptr);
+    ok &= CHECK(canvas.GetPresentCount() == 1);
+    if (canvas.GetPresentCount() != 1) {
+        std::fprintf(stderr, "  present count = %llu\n", ToULL(canvas.GetPresentCount()));
+    }
+    ok &= CHECK(IsWindowVisible(hwnd) != FALSE);
+    ok &= CHECK(canvas.GetActiveMonitor().handle == monitor.handle);
+
+    RECT windowRect{};
+    ok &= CHECK(GetWindowRect(hwnd, &windowRect) != FALSE);
+    if (!CHECK(RectsEqual(windowRect, monitor.bounds))) {
+        PrintRect("window rect", windowRect);
+        PrintRect("monitor bounds", monitor.bounds);
+        ok = false;
+    }
+    return ok;
+}
+
+// Validates everything that must hold once the canvas is idle.
+bool CheckIdleState(const wind::FreezeCanvas& canvas, HWND hwnd)
+{
+    bool ok = true;
+    ok &= CHECK(!canvas.IsActive());
+    ok &= CHECK(!IsWindowVisible(hwnd));
+    ok &= CHECK(canvas.GetInkTarget() == nullptr);
+    ok &= CHECK(canvas.GetFrameLatencyWaitableObject() == nullptr);
+    ok &= CHECK(canvas.GetPresentCount() == 0);
+    return ok;
+}
+
+bool TestDpiAwareness()
+{
+    Section("DPI awareness (per-monitor v2)");
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        // ERROR_ACCESS_DENIED means it was already set (e.g. via manifest);
+        // the equality check below is the real gate.
+        std::fprintf(stderr, "  SetProcessDpiAwarenessContext failed: GetLastError() = %lu\n",
+                     GetLastError());
+    }
+    REQUIRE(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+                                         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE);
+    return true;
+}
+
+bool TestMonitor(wind::MonitorInfo& monitor)
+{
+    Section("GetMonitorAtCursor");
+    monitor = wind::GetMonitorAtCursor();
+    REQUIRE(monitor.IsValid());
+    REQUIRE(monitor.Width() > 0);
+    REQUIRE(monitor.Height() > 0);
+    CHECK(monitor.dpiX >= 96);
+    CHECK(monitor.dpiY >= 96);
+    std::printf("         monitor '%s' bounds {%ld, %ld, %ld, %ld} (%dx%d) dpi %ux%u\n",
+                ToUtf8(monitor.deviceName).c_str(), monitor.bounds.left, monitor.bounds.top,
+                monitor.bounds.right, monitor.bounds.bottom, monitor.Width(), monitor.Height(),
+                monitor.dpiX, monitor.dpiY);
+    return true;
+}
+
+bool TestGraphicsDevice(wind::GraphicsDevice& graphics)
+{
+    Section("GraphicsDevice::Initialize");
+    REQUIRE(graphics.Initialize());
+    REQUIRE(CheckAllGetters(graphics));
+
+    Section("GraphicsDevice::RecoverFromDeviceLost");
+    REQUIRE(graphics.RecoverFromDeviceLost());
+    REQUIRE(CheckAllGetters(graphics));
+    return true;
+}
+
+bool TestFreezeCanvas(wind::GraphicsDevice& graphics, wind::FreezeCanvas& canvas,
+                      const wind::MonitorInfo& monitor)
+{
+    Section("ScreenCapture::CaptureMonitor");
+    wind::CapturedFrame frame;
+    REQUIRE(CaptureAndValidate(graphics, monitor, frame));
+
+    Section("FreezeCanvas::Initialize");
+    REQUIRE(canvas.Initialize(GetModuleHandleW(nullptr), &graphics, []() { ++g_dismissCount; }));
+    const HWND hwnd = canvas.GetHwnd();
+    REQUIRE(hwnd != nullptr);
+    REQUIRE(IsWindow(hwnd) != FALSE);
+    CHECK(!IsWindowVisible(hwnd));
+
+    Section("FreezeCanvas window styles");
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const auto exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    CHECK((style & WS_POPUP) != 0);
+    CHECK((exStyle & WS_EX_TOPMOST) != 0);
+    CHECK((exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0);
+    CHECK((exStyle & WS_EX_TOOLWINDOW) == 0);
+    // Never foreground: a foreground borderless-fullscreen window makes
+    // FreeSync/VRR panels drop to the canvas's idle present rate.
+    CHECK((exStyle & WS_EX_NOACTIVATE) != 0);
+
+    Section("FreezeCanvas keyboard window");
+    const HWND keyboardHwnd = canvas.GetKeyboardHwnd();
+    REQUIRE(keyboardHwnd != nullptr);
+    CHECK(keyboardHwnd != hwnd);
+    CHECK(!IsWindowVisible(keyboardHwnd));
+    CHECK((static_cast<DWORD>(GetWindowLongPtrW(keyboardHwnd, GWL_EXSTYLE)) & WS_EX_TOOLWINDOW) != 0);
+
+    Section("FreezeCanvas OBS visibility (display affinity)");
+    DWORD affinity = 0xFFFFFFFFu;
+    CHECK(GetWindowDisplayAffinity(hwnd, &affinity) != FALSE);
+    if (!CHECK(affinity == WDA_NONE)) {
+        std::fprintf(stderr, "  display affinity = 0x%08lX (window would be hidden from capture)\n",
+                     affinity);
+    }
+
+    Section("FreezeCanvas idle state before activation");
+    CHECK(!canvas.IsActive());
+    CHECK(canvas.GetInkTarget() == nullptr);
+    CHECK(canvas.GetFrameLatencyWaitableObject() == nullptr);
+
+    Section("FreezeCanvas::Activate (cycle 1)");
+    REQUIRE(canvas.Activate(monitor, std::move(frame)));
+    REQUIRE(CheckActiveState(canvas, hwnd, monitor));
+
+    Section("FreezeCanvas zero idle redraws (~250 ms message pump)");
+    PumpMessagesFor(250);
+    if (!CHECK(canvas.GetPresentCount() == 1)) {
+        std::fprintf(stderr, "  present count after idle pump = %llu (expected 1)\n",
+                     ToULL(canvas.GetPresentCount()));
+    }
+    CHECK(canvas.IsActive());
+
+    Section("FreezeCanvas::PresentDirtyRect");
+    CHECK(canvas.PresentDirtyRect(RECT{ 16, 16, 128, 128 }));
+    if (!CHECK(canvas.GetPresentCount() == 2)) {
+        std::fprintf(stderr, "  present count after dirty present = %llu (expected 2)\n",
+                     ToULL(canvas.GetPresentCount()));
+    }
+
+    Section("FreezeCanvas batched drawing + vector undo + clear");
+    const uint64_t countBeforeDraw = canvas.GetPresentCount();
+    canvas.SetTool(wind::ToolType::Pen);
+    canvas.SetColorIndex(1);
+    canvas.SetBrushSize(wind::BrushSize::Medium);
+
+    // Simulate a burst of high-polling-rate mouse messages without presenting inside WndProc.
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 120));
+    for (int i = 1; i <= 20; ++i) {
+        SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(120 + i * 8, 120 + i * 4));
+    }
+    CHECK(canvas.GetPresentCount() == countBeforeDraw); // Zero presents inside WM_MOUSEMOVE!
+    CHECK(canvas.HasPendingRender());
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetPresentCount() == countBeforeDraw + 1);
+    CHECK(!canvas.HasPendingRender());
+
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(280, 200));
+    CHECK(canvas.GetStrokeCount() == 1);
+    CHECK(canvas.GetToolState().canUndo);
+    CHECK(canvas.GetToolState().canClear);
+    CHECK(canvas.FlushPendingRender(false));
+
+    // Add a second stroke (Arrow) and verify Undo + ClearAll vector replay.
+    canvas.SetTool(wind::ToolType::Arrow);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(300, 300));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(420, 360));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(420, 360));
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetStrokeCount() == 2);
+
+    // Add a third stroke (Ellipse) with custom AppConfig (smoothing, fill, dash, rounded, double arrow).
+    wind::AppConfig customCfg = wind::AppConfig::Default();
+    customCfg.smoothingEnabled = true;
+    customCfg.smoothingStrength = 0.75f;
+    customCfg.shapeFilled = true;
+    customCfg.shapeFillAlpha = 0.30f;
+    customCfg.shapeDashed = true;
+    customCfg.rectCornerRadiusDip = 12.0f;
+    customCfg.arrowDoubleHeaded = true;
+    customCfg.palette[1] = D2D1::ColorF(0.20f, 0.90f, 0.60f, 1.0f);
+    customCfg.bottomGlowIntensity = 0.65f;
+    canvas.SetConfig(customCfg);
+
+    canvas.SetTool(wind::ToolType::Ellipse);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(440, 200));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON | MK_SHIFT, MAKELPARAM(560, 310));
+    SendMessageW(hwnd, WM_LBUTTONUP, MK_SHIFT, MAKELPARAM(560, 310));
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetStrokeCount() == 3);
+
+    CHECK(!canvas.GetToolState().canRedo);
+    CHECK(canvas.Undo());
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(canvas.GetToolState().canRedo);
+    CHECK(canvas.Undo());
+    CHECK(canvas.GetStrokeCount() == 1);
+    CHECK(canvas.GetToolState().canUndo);
+    CHECK(canvas.GetToolState().canRedo);
+
+    // Redo restores undone strokes in LIFO order.
+    CHECK(canvas.Redo());
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(canvas.GetToolState().canRedo);
+    CHECK(canvas.Redo());
+    CHECK(canvas.GetStrokeCount() == 3);
+    CHECK(!canvas.GetToolState().canRedo);
+    CHECK(!canvas.Redo()); // nothing left to redo
+
+    // Undo once, then draw a new stroke: redo stack must clear.
+    CHECK(canvas.Undo());
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(canvas.GetToolState().canRedo);
+    canvas.SetTool(wind::ToolType::Pen);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(180, 180));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(190, 190));
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetStrokeCount() == 3);
+    CHECK(!canvas.GetToolState().canRedo);
+
+    // Whole-stroke eraser: swiping across the (180,180)->(190,190) pen trace
+    // removes the entire stroke, and Undo / Redo restore & re-erase it cleanly.
+    customCfg.eraserWholeStroke = true;
+    canvas.SetConfig(customCfg);
+    canvas.SetTool(wind::ToolType::Eraser);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(175, 185));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(195, 185));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(195, 185));
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(canvas.GetToolState().canUndo);
+    CHECK(canvas.Undo());
+    CHECK(canvas.GetStrokeCount() == 3);
+    CHECK(canvas.GetToolState().canRedo);
+    CHECK(canvas.Redo());
+    CHECK(canvas.GetStrokeCount() == 2);
+
+    // Shortcuts reach the canvas through its hidden keyboard window ('C' = clear).
+    SendMessageW(keyboardHwnd, WM_KEYDOWN, 'C', 0);
+    CHECK(canvas.GetStrokeCount() == 0);
+    CHECK(!canvas.GetToolState().canUndo);
+    CHECK(!canvas.GetToolState().canRedo);
+    CHECK(!canvas.GetToolState().canClear);
+
+    // Restore default config (rememberCanvasState = true), then draw 2 strokes
+    // and undo 1 so we can verify canvas memory survives close & reopen.
+    canvas.SetConfig(wind::AppConfig::Default());
+    canvas.SetTool(wind::ToolType::Pen);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 100));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(140, 120));
+    CHECK(canvas.FlushPendingRender(false));
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 100));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(240, 120));
+    CHECK(canvas.FlushPendingRender(false));
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(canvas.Undo());
+    CHECK(canvas.GetStrokeCount() == 1);
+    CHECK(canvas.GetToolState().canUndo);
+    CHECK(canvas.GetToolState().canRedo);
+
+    // Alt+F4 on the keyboard window dismisses but must not destroy it.
+    const int dismissalsBeforeClose = g_dismissCount;
+    SendMessageW(keyboardHwnd, WM_CLOSE, 0, 0);
+    constexpr int kExpectedDismissals = 1;
+    CHECK(g_dismissCount == dismissalsBeforeClose + kExpectedDismissals);
+    CHECK(IsWindow(keyboardHwnd) != FALSE);
+    CHECK(canvas.GetKeyboardHwnd() == keyboardHwnd);
+
+    Section("FreezeCanvas::Deactivate (cycle 1)");
+    canvas.Deactivate();
+    CHECK(CheckIdleState(canvas, hwnd));
+    CHECK(canvas.GetHwnd() == hwnd); // window is reused, not destroyed
+    CHECK(!canvas.PresentDirtyRect(RECT{ 16, 16, 128, 128 })); // no swap chain while idle
+
+    // Re-binds a DirectComposition target to the same HWND. Activate() calls
+    // ReleaseFullscreenResources() (which resets the present counter) and then
+    // replays remembered strokes before presenting once (count must be 1).
+    Section("ScreenCapture::CaptureMonitor (cycle 2)");
+    wind::CapturedFrame frame2;
+    REQUIRE(CaptureAndValidate(graphics, monitor, frame2));
+
+    Section("FreezeCanvas::Activate (cycle 2, same HWND + canvas memory)");
+    REQUIRE(canvas.Activate(monitor, std::move(frame2)));
+    CHECK(canvas.GetHwnd() == hwnd);
+    REQUIRE(CheckActiveState(canvas, hwnd, monitor));
+    CHECK(canvas.GetStrokeCount() == 1);
+    CHECK(canvas.GetToolState().canUndo);
+    CHECK(canvas.GetToolState().canRedo);
+    CHECK(canvas.GetToolState().canClear);
+    CHECK(canvas.Redo());
+    CHECK(canvas.GetStrokeCount() == 2);
+    CHECK(!canvas.GetToolState().canRedo);
+    CHECK(canvas.ClearAll());
+    CHECK(canvas.GetStrokeCount() == 0);
+
+    // Direct StrokeEngine Windows Ink variable-width pressure test (Pen +
+    // Highlighter + Replay + Undo/Redo + Whole-Stroke Erase).
+    Section("StrokeEngine Windows Ink pressure rendering");
+    {
+        wind::StrokeEngine engine;
+        engine.ResetSession(monitor.Width(), monitor.Height(), monitor.ScaleX());
+        wind::AppConfig inkCfg = wind::AppConfig::Default();
+        inkCfg.penPressureEnabled = true;
+        engine.SetConfig(inkCfg);
+
+        const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT>(monitor.Width()), static_cast<UINT>(monitor.Height()));
+        const D2D1_PIXEL_FORMAT fmt =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        wind::ComPtr<ID2D1BitmapRenderTarget> inkRt;
+        REQUIRE(SUCCEEDED(graphics.GetD2DContext()->CreateCompatibleRenderTarget(
+            nullptr, &sz, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &inkRt)));
+
+        engine.SetTool(wind::ToolType::Pen);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 100.0f), false, 0.15f);
+        for (int i = 1; i <= 12; ++i) {
+            const float p = std::clamp(0.15f + 0.07f * static_cast<float>(i), 0.0f, 1.0f);
+            engine.AddStrokePoint(D2D1::Point2F(100.0f + i * 14.0f, 100.0f + i * 5.0f), false, p);
+        }
+        engine.EndStroke(D2D1::Point2F(280.0f, 165.0f), false, 0.25f);
+        const wind::DirtyUpdate u1 = engine.FlushToInkTarget(graphics.GetD2DFactory(), inkRt.Get());
+        CHECK(u1.needsRender);
+        CHECK(engine.GetStrokeCount() == 1);
+
+        engine.SetTool(wind::ToolType::Highlighter);
+        engine.BeginStroke(D2D1::Point2F(100.0f, 220.0f), false, 0.35f);
+        engine.AddStrokePoint(D2D1::Point2F(180.0f, 220.0f), false, 0.85f);
+        engine.AddStrokePoint(D2D1::Point2F(260.0f, 225.0f), false, 0.50f);
+        engine.EndStroke(D2D1::Point2F(300.0f, 225.0f), false, 0.30f);
+        const wind::DirtyUpdate u2 = engine.FlushToInkTarget(graphics.GetD2DFactory(), inkRt.Get());
+        CHECK(u2.needsRender);
+        CHECK(engine.GetStrokeCount() == 2);
+
+        // Undo + Redo replay variable-width strokes cleanly.
+        CHECK(engine.Undo(graphics.GetD2DFactory(), inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 1);
+        CHECK(engine.Redo(graphics.GetD2DFactory(), inkRt.Get()));
+        CHECK(engine.GetStrokeCount() == 2);
+
+        // Whole-stroke eraser hits variable-width stroke cleanly.
+        inkCfg.eraserWholeStroke = true;
+        engine.SetConfig(inkCfg);
+        engine.SetTool(wind::ToolType::Eraser);
+        engine.BeginStroke(D2D1::Point2F(180.0f, 210.0f), false);
+        engine.AddStrokePoint(D2D1::Point2F(180.0f, 235.0f), false);
+        engine.EndStroke(D2D1::Point2F(180.0f, 235.0f), false);
+        CHECK(engine.GetStrokeCount() == 1);
+        engine.ClearDeviceResources();
+    }
+
+    Section("FreezeCanvas::Deactivate (cycle 2)");
+    canvas.Deactivate();
+    CHECK(CheckIdleState(canvas, hwnd));
+
+    if (g_dismissCount != kExpectedDismissals) {
+        std::printf("         note: dismiss callback fired %d unexpected time(s) during the test\n",
+                    g_dismissCount - kExpectedDismissals);
+    }
+    return true;
+}
+
+bool TestFloatingToolbox(wind::GraphicsDevice& graphics, wind::FloatingToolbox& toolbox,
+                         const wind::MonitorInfo& monitor)
+{
+    Section("FloatingToolbox::Initialize");
+    wind::ToolboxCallbacks callbacks{};
+    REQUIRE(toolbox.Initialize(GetModuleHandleW(nullptr), &graphics, std::move(callbacks)));
+    const HWND hwnd = toolbox.GetHwnd();
+    REQUIRE(hwnd != nullptr);
+    REQUIRE(IsWindow(hwnd) != FALSE);
+    CHECK(!IsWindowVisible(hwnd));
+
+    Section("FloatingToolbox window styles & OBS exclusion");
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const auto exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    CHECK((style & WS_POPUP) != 0);
+    CHECK((exStyle & WS_EX_NOACTIVATE) != 0);
+    CHECK((exStyle & WS_EX_TOOLWINDOW) != 0);
+    CHECK((exStyle & WS_EX_TOPMOST) != 0);
+    CHECK((exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0);
+
+    DWORD affinity = 0;
+    CHECK(GetWindowDisplayAffinity(hwnd, &affinity) != FALSE);
+    if (!CHECK(affinity == WDA_EXCLUDEFROMCAPTURE)) {
+        std::fprintf(stderr, "  toolbox display affinity = 0x%08lX (expected WDA_EXCLUDEFROMCAPTURE = 0x11)\n",
+                     affinity);
+    }
+
+    Section("FloatingToolbox::Show with frosted backdrop & zero idle redraws");
+    wind::CapturedFrame backdropFrame = CreateSyntheticFrame(graphics, monitor);
+    REQUIRE(backdropFrame.IsValid());
+    wind::ToolState state{};
+    REQUIRE(toolbox.Show(monitor, state, backdropFrame.bitmap.Get()));
+    CHECK(toolbox.IsVisible());
+    CHECK(!toolbox.IsDismissing());
+    CHECK(toolbox.GetPresentCount() == 1);
+    PumpMessagesFor(220);
+    CHECK(toolbox.GetPresentCount() == 1);
+
+    // Unchanged state must not present; changed state must present once.
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 1);
+    state.tool = wind::ToolType::Highlighter;
+    state.canUndo = true;
+    state.canClear = true;
+    toolbox.UpdateState(state);
+    CHECK(toolbox.GetPresentCount() == 2);
+
+    Section("FloatingToolbox::Dismiss animation & re-Show");
+    toolbox.Dismiss();
+    CHECK(toolbox.IsDismissing());
+    PumpMessagesFor(260);
+    CHECK(!toolbox.IsVisible());
+    CHECK(!toolbox.IsDismissing());
+
+    // Second Show verifies DirectComposition target re-binding on the same HWND.
+    REQUIRE(toolbox.Show(monitor, state, backdropFrame.bitmap.Get()));
+    CHECK(toolbox.IsVisible());
+    CHECK(toolbox.GetPresentCount() == 1);
+    toolbox.HideImmediate();
+    CHECK(!toolbox.IsVisible());
+    backdropFrame.Reset();
+
+    // Third Show after RecoverFromDeviceLost verifies icon geometries rebuild on new D2D factory.
+    Section("FloatingToolbox::Show after RecoverFromDeviceLost");
+    REQUIRE(graphics.RecoverFromDeviceLost());
+    REQUIRE(toolbox.Show(monitor, state));
+    CHECK(toolbox.IsVisible());
+    CHECK(toolbox.GetPresentCount() == 1);
+    toolbox.HideImmediate();
+    CHECK(!toolbox.IsVisible());
+    return true;
+}
+
+bool TestAppConfigPersistence()
+{
+    Section("AppConfig save/load round-trip");
+    wchar_t tempDir[MAX_PATH]{};
+    REQUIRE(GetTempPathW(MAX_PATH, tempDir) > 0);
+    const std::wstring cfgPath = std::wstring(tempDir) + L"wind_smoke_test_config.ini";
+    DeleteFileW(cfgPath.c_str());
+
+    wind::AppConfig saved = wind::AppConfig::Default();
+    saved.smoothingEnabled = false;
+    saved.smoothingStrength = 0.82f;
+    saved.drawingSensitivity = 0.45f;
+    saved.sensitivityAlwaysWhileFrozen = true;
+    saved.eraserWholeStroke = true;
+    saved.highlighterOpacity = 0.48f;
+    saved.penSizesDip = { 2.5f, 7.5f, 14.0f };
+    saved.shapeFilled = true;
+    saved.shapeFillAlpha = 0.33f;
+    saved.shapeDashed = true;
+    saved.rectCornerRadiusDip = 14.0f;
+    saved.arrowDoubleHeaded = true;
+    saved.hotkeyToggleFreeze = wind::ActionBinding::Pair(
+        wind::InputBinding::Mouse(wind::MouseBindButton::XButton2, MOD_CONTROL),
+        wind::InputBinding::Key(VK_F8, MOD_ALT));
+    saved.hotkeyRadialMenu = wind::ActionBinding::Pair(
+        wind::InputBinding::Mouse(wind::MouseBindButton::Right, 0),
+        wind::InputBinding::Key('Q', 0));
+    saved.hotkeyUndo = wind::ActionBinding::Pair(
+        wind::InputBinding::Mouse(wind::MouseBindButton::XButton1, 0),
+        wind::InputBinding::Key('Z', MOD_CONTROL));
+    saved.hotkeyRedo = wind::ActionBinding::Pair(
+        wind::InputBinding::Key('Y', MOD_CONTROL | MOD_SHIFT),
+        wind::InputBinding::Key('Z', MOD_CONTROL | MOD_SHIFT));
+    saved.hotkeyClear = wind::ActionBinding::Pair(
+        wind::InputBinding::Key('X', MOD_SHIFT),
+        wind::InputBinding::Key(VK_DELETE, MOD_CONTROL));
+    saved.hotkeyToggleEraser = wind::ActionBinding::Pair(
+        wind::InputBinding::Mouse(wind::MouseBindButton::Middle, 0),
+        wind::InputBinding::Key('E', 0));
+    saved.hotkeyToggleConfig = wind::ActionBinding::Pair(
+        wind::InputBinding::Key(VK_F2, 0),
+        wind::InputBinding::Key(VK_OEM_COMMA, MOD_CONTROL));
+    saved.palette[2] = D2D1::ColorF(0.25f, 0.50f, 0.75f, 1.0f);
+    saved.showBottomGlow = false;
+    saved.bottomGlowIntensity = 1.25f;
+    saved.rememberCanvasState = false;
+    saved.penPressureEnabled = false;
+    saved.showUiInCapture = true;
+
+    REQUIRE(wind::SaveConfig(saved, cfgPath));
+    wind::AppConfig loaded = wind::AppConfig::Default();
+    REQUIRE(wind::LoadConfig(loaded, cfgPath));
+    DeleteFileW(cfgPath.c_str());
+
+    CHECK(loaded.smoothingEnabled == saved.smoothingEnabled);
+    CHECK(wind::FloatNearlyEqual(loaded.smoothingStrength, saved.smoothingStrength));
+    CHECK(wind::FloatNearlyEqual(loaded.drawingSensitivity, saved.drawingSensitivity));
+    CHECK(loaded.sensitivityAlwaysWhileFrozen == saved.sensitivityAlwaysWhileFrozen);
+    CHECK(loaded.eraserWholeStroke == saved.eraserWholeStroke);
+    CHECK(wind::FloatNearlyEqual(loaded.highlighterOpacity, saved.highlighterOpacity));
+    CHECK(wind::FloatNearlyEqual(loaded.penSizesDip[1], saved.penSizesDip[1]));
+    CHECK(loaded.shapeFilled == saved.shapeFilled);
+    CHECK(loaded.shapeDashed == saved.shapeDashed);
+    CHECK(loaded.arrowDoubleHeaded == saved.arrowDoubleHeaded);
+    CHECK(loaded.hotkeyToggleFreeze == saved.hotkeyToggleFreeze);
+    CHECK(loaded.hotkeyRadialMenu == saved.hotkeyRadialMenu);
+    CHECK(loaded.hotkeyUndo == saved.hotkeyUndo);
+    CHECK(loaded.hotkeyRedo == saved.hotkeyRedo);
+    CHECK(loaded.hotkeyClear == saved.hotkeyClear);
+    CHECK(loaded.hotkeyToggleEraser == saved.hotkeyToggleEraser);
+    CHECK(loaded.hotkeyToggleConfig == saved.hotkeyToggleConfig);
+    CHECK(loaded.showBottomGlow == saved.showBottomGlow);
+    CHECK(wind::FloatNearlyEqual(loaded.bottomGlowIntensity, saved.bottomGlowIntensity));
+    CHECK(loaded.rememberCanvasState == saved.rememberCanvasState);
+    CHECK(loaded.penPressureEnabled == saved.penPressureEnabled);
+    CHECK(loaded.showUiInCapture == saved.showUiInCapture);
+    CHECK(std::fabs(loaded.palette[2].r - saved.palette[2].r) < 0.01f);
+    CHECK(std::fabs(loaded.palette[2].g - saved.palette[2].g) < 0.01f);
+    CHECK(std::fabs(loaded.palette[2].b - saved.palette[2].b) < 0.01f);
+    return true;
+}
+
+bool TestConfigPanel(wind::GraphicsDevice& graphics, wind::ConfigPanel& panel,
+                     const wind::MonitorInfo& monitor)
+{
+    Section("ConfigPanel::Initialize & OBS exclusion");
+    wind::ConfigPanelCallbacks callbacks{};
+    REQUIRE(panel.Initialize(GetModuleHandleW(nullptr), &graphics, std::move(callbacks)));
+    const HWND hwnd = panel.GetHwnd();
+    REQUIRE(hwnd != nullptr);
+    REQUIRE(IsWindow(hwnd) != FALSE);
+    CHECK(!IsWindowVisible(hwnd));
+
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const auto exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    CHECK((style & WS_POPUP) != 0);
+    CHECK((exStyle & WS_EX_NOACTIVATE) != 0);
+    CHECK((exStyle & WS_EX_TOOLWINDOW) != 0);
+    CHECK((exStyle & WS_EX_TOPMOST) != 0);
+    CHECK((exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0);
+
+    DWORD affinity = 0;
+    CHECK(GetWindowDisplayAffinity(hwnd, &affinity) != FALSE);
+    CHECK(affinity == WDA_EXCLUDEFROMCAPTURE);
+
+    Section("ConfigPanel::Show centered with frosted backdrop & zero idle redraws");
+    wind::CapturedFrame backdrop = CreateSyntheticFrame(graphics, monitor);
+    REQUIRE(backdrop.IsValid());
+    wind::AppConfig cfg = wind::AppConfig::Default();
+    REQUIRE(panel.Show(monitor, cfg, 0, 0.0f, backdrop.bitmap.Get(), wind::ConfigTab::Hotkeys));
+    CHECK(panel.IsVisible());
+    CHECK(!panel.IsDismissing());
+    CHECK(!panel.IsCapturingInput());
+    CHECK(panel.GetPresentCount() == 1);
+    const POINT monitorCenter{ (monitor.bounds.left + monitor.bounds.right) / 2,
+                               (monitor.bounds.top + monitor.bounds.bottom) / 2 };
+    CHECK(panel.ContainsScreenPoint(monitorCenter));
+    PumpMessagesFor(220);
+    CHECK(panel.GetPresentCount() == 1);
+
+    panel.UpdateConfig(cfg, 0);
+    CHECK(panel.GetPresentCount() == 1);
+    cfg.smoothingStrength = 0.70f;
+    panel.UpdateConfig(cfg, 0);
+    CHECK(panel.GetPresentCount() == 2);
+    panel.SelectTab(wind::ConfigTab::Brush);
+    CHECK(panel.GetPresentCount() == 3);
+
+    Section("ConfigPanel::Dismiss & RecoverFromDeviceLost");
+    panel.Dismiss();
+    CHECK(panel.IsDismissing());
+    PumpMessagesFor(260);
+    CHECK(!panel.IsVisible());
+    CHECK(!panel.IsDismissing());
+
+    backdrop.Reset();
+    REQUIRE(graphics.RecoverFromDeviceLost());
+    REQUIRE(panel.Show(monitor, cfg, 1, 0.0f, nullptr));
+    CHECK(panel.IsVisible());
+    CHECK(panel.GetPresentCount() == 1);
+    panel.HideImmediate();
+    CHECK(!panel.IsVisible());
+    return true;
+}
+
+bool TestRadialMenu(wind::GraphicsDevice& graphics, wind::RadialMenu& menu,
+                    const wind::MonitorInfo& monitor)
+{
+    Section("RadialMenu::Initialize & OBS exclusion");
+    wind::RadialMenuCallbacks callbacks{};
+    REQUIRE(menu.Initialize(GetModuleHandleW(nullptr), &graphics, std::move(callbacks)));
+    const HWND hwnd = menu.GetHwnd();
+    REQUIRE(hwnd != nullptr);
+    REQUIRE(IsWindow(hwnd) != FALSE);
+    CHECK(!IsWindowVisible(hwnd));
+
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const auto exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    CHECK((style & WS_POPUP) != 0);
+    CHECK((exStyle & WS_EX_NOACTIVATE) != 0);
+    CHECK((exStyle & WS_EX_TOOLWINDOW) != 0);
+    CHECK((exStyle & WS_EX_TOPMOST) != 0);
+    CHECK((exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0);
+
+    DWORD affinity = 0;
+    CHECK(GetWindowDisplayAffinity(hwnd, &affinity) != FALSE);
+    CHECK(affinity == WDA_EXCLUDEFROMCAPTURE);
+
+    Section("RadialMenu::Show with frosted backdrop & zero idle redraws");
+    wind::CapturedFrame backdrop = CreateSyntheticFrame(graphics, monitor);
+    REQUIRE(backdrop.IsValid());
+    const POINT anchor{ (monitor.bounds.left + monitor.bounds.right) / 2,
+                        (monitor.bounds.top + monitor.bounds.bottom) / 2 };
+    wind::ToolState state{};
+    wind::AppConfig cfg = wind::AppConfig::Default();
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, backdrop.bitmap.Get(), false));
+    CHECK(menu.IsVisible());
+    CHECK(!menu.IsDismissing());
+    CHECK(menu.GetPresentCount() == 1);
+    CHECK(menu.ContainsScreenPoint(anchor));
+    CHECK(!menu.ContainsScreenPoint(POINT{ monitor.bounds.left + 2, monitor.bounds.top + 2 }));
+    PumpMessagesFor(200);
+    CHECK(menu.GetPresentCount() == 1);
+
+    // Unchanged state/config must not present; changed state presents once.
+    menu.UpdateState(state);
+    menu.UpdateConfig(cfg);
+    CHECK(menu.GetPresentCount() == 1);
+    state.tool = wind::ToolType::Arrow;
+    menu.UpdateState(state);
+    CHECK(menu.GetPresentCount() == 2);
+
+    Section("RadialMenu::Dismiss & RecoverFromDeviceLost");
+    menu.Dismiss();
+    CHECK(menu.IsDismissing());
+    // Dismissing popups must immediately become click-through so WM_SETCURSOR
+    // hands the cursor back to FreezeCanvas on frame 0 of the fade-out.
+    CHECK((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
+    PumpMessagesFor(200);
+    CHECK(!menu.IsVisible());
+    CHECK(!menu.IsDismissing());
+    CHECK((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+
+    backdrop.Reset();
+    REQUIRE(graphics.RecoverFromDeviceLost());
+    REQUIRE(menu.Show(monitor, anchor, state, cfg, nullptr, wind::RadialTrigger::Key('Q')));
+    CHECK(menu.IsVisible());
+    CHECK(menu.GetPresentCount() == 1);
+    // Releasing the keyboard trigger on the hub transitions cleanly to tap mode.
+    CHECK(menu.NotifyTriggerKeyUp('Q'));
+    CHECK(menu.IsVisible());
+    menu.HideImmediate();
+    CHECK(!menu.IsVisible());
+    return true;
+}
+
+bool TestCursorArchitecture(const wind::MonitorInfo& monitor)
+{
+    Section("CursorManager hardware cursors & caching");
+    CHECK(wind::CursorManager::Arrow() != nullptr);
+    CHECK(wind::CursorManager::Hand() != nullptr);
+    CHECK(wind::CursorManager::IBeam() != nullptr);
+    CHECK(wind::CursorManager::NativePen() != nullptr);
+
+    wind::CursorManager cm;
+    cm.EnsureEraserCursor(16.0f, 1.0f, false);
+    const HCURSOR ring1 = cm.GetEraserCursor();
+    CHECK(ring1 != nullptr);
+    CHECK(cm.HasHardwareEraserRing());
+
+    // Identical parameters must reuse the exact cached HCURSOR (zero GDI churn).
+    cm.EnsureEraserCursor(16.0f, 1.0f, false);
+    CHECK(cm.GetEraserCursor() == ring1);
+
+    // Switching to whole-stroke dashed mode rebuilds the hardware cursor.
+    cm.EnsureEraserCursor(16.0f, 1.0f, true);
+    CHECK(cm.GetEraserCursor() != nullptr);
+    CHECK(cm.HasHardwareEraserRing());
+
+    // Giant radius (> 128 px dim) cleanly falls back to dot cursor + D2D ring.
+    cm.EnsureEraserCursor(80.0f, 1.0f, false);
+    CHECK(cm.GetEraserCursor() != nullptr);
+    CHECK(!cm.HasHardwareEraserRing());
+    cm.Reset();
+
+    Section("StrokeEngine hardware eraser ring suppresses hover dirty rects");
+    wind::StrokeEngine engine;
+    engine.ResetSession(400, 300, 1.0f);
+    engine.SetTool(wind::ToolType::Eraser);
+    engine.SetHardwareEraserRing(true);
+    engine.UpdateCursor(D2D1::Point2F(100.0f, 100.0f), true);
+    CHECK(!engine.HasPendingUpdate());
+    engine.SetHardwareEraserRing(false);
+    CHECK(engine.HasPendingUpdate());
+
+    Section("MouseSpeedHook worker-thread lifecycle");
+    wind::MouseSpeedHook hook;
+    CHECK(!hook.IsRunning());
+    if (hook.Enable(GetModuleHandleW(nullptr), monitor.bounds, 0.75f)) {
+        CHECK(hook.IsRunning());
+        hook.UpdateParams(monitor.bounds, 0.50f);
+        hook.SetPenActive(true);
+        hook.SetPenActive(false);
+        hook.Disable();
+    }
+    CHECK(!hook.IsRunning());
+    return true;
+}
+
+} // namespace
+
+int main()
+{
+    const auto start = std::chrono::steady_clock::now();
+
+    if (!TestDpiAwareness()) {
+        std::fprintf(stderr, "SMOKE TEST FAILED: DPI awareness (%d failure(s))\n", g_failures);
+        return 1;
+    }
+
+    wind::MonitorInfo monitor;
+    if (!TestMonitor(monitor)) {
+        std::fprintf(stderr, "SMOKE TEST FAILED: monitor lookup (%d failure(s))\n", g_failures);
+        return 1;
+    }
+
+    {
+        // Declaration order guarantees the canvas is destroyed before the
+        // graphics device even on early exit; the explicit Shutdown() calls
+        // below enforce the same order on the normal path.
+        wind::GraphicsDevice graphics;
+        wind::FreezeCanvas canvas;
+        wind::FloatingToolbox toolbox;
+        wind::RadialMenu radialMenu;
+        wind::ConfigPanel configPanel;
+
+        bool ok = TestAppConfigPersistence();
+        if (ok) {
+            ok = TestCursorArchitecture(monitor);
+        }
+        if (ok) {
+            ok = TestGraphicsDevice(graphics);
+        }
+        if (ok) {
+            ok = TestFreezeCanvas(graphics, canvas, monitor);
+        }
+        if (ok) {
+            ok = TestFloatingToolbox(graphics, toolbox, monitor);
+        }
+        if (ok) {
+            ok = TestRadialMenu(graphics, radialMenu, monitor);
+        }
+        if (ok) {
+            ok = TestConfigPanel(graphics, configPanel, monitor);
+        }
+
+        Section("Shutdown (configPanel, radialMenu, toolbox & canvas before graphics)");
+        configPanel.Shutdown();
+        CHECK(configPanel.GetHwnd() == nullptr);
+        radialMenu.Shutdown();
+        CHECK(radialMenu.GetHwnd() == nullptr);
+        toolbox.Shutdown();
+        CHECK(toolbox.GetHwnd() == nullptr);
+        canvas.Shutdown();
+        CHECK(canvas.GetHwnd() == nullptr);
+        CHECK(!canvas.IsActive());
+        graphics.Shutdown();
+        CHECK(!graphics.IsInitialized());
+
+        if (!ok) {
+            std::fprintf(stderr, "SMOKE TEST FAILED: aborted after a required check (%d failure(s))\n",
+                         g_failures);
+            return 1;
+        }
+    }
+
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "SMOKE TEST FAILED: %d failure(s) in %lld ms\n", g_failures,
+                     static_cast<long long>(elapsedMs));
+        return 1;
+    }
+
+    std::printf("SMOKE TEST PASSED in %lld ms\n", static_cast<long long>(elapsedMs));
+    return 0;
+}
